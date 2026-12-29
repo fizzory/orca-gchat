@@ -1,0 +1,114 @@
+{
+  "manifestVersion": 2,
+  "id": "gchat-bot-connector",
+  "name": "Google Chat",
+  "version": "0.1.0",
+  "description": "Connect Orca bots to Google Chat Spaces and DMs over Cloud Pub/Sub pull, with single-use challenge pairing, interactive approval cards, and a tunnel-free paired item outbox.",
+  "author": {
+    "name": "Fizzory",
+    "url": "https://github.com/fizzory"
+  },
+  "repository": "https://github.com/fizzory/orca-gchat",
+  "homepage": "https://github.com/fizzory/orca-gchat",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "gchat",
+        "title": "Google Chat",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "gchat-status",
+        "text": "GChat: Setup",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Google Chat Bot Connector",
+        "command": "gchat.openPanel"
+      }
+    ],
+    "commands": [
+      {
+        "id": "gchat.openPanel",
+        "title": "Google Chat: Open Connector"
+      },
+      {
+        "id": "gchat.toggleListener",
+        "title": "Google Chat: Start / Pause Listener"
+      },
+      {
+        "id": "gchat.runDoctor",
+        "title": "Google Chat: Run Health Check"
+      }
+    ],
+    "settings": [
+      {
+        "key": "maxConcurrentSessions",
+        "title": "Max Concurrent Sessions",
+        "description": "Maximum number of bot turns running concurrently across distinct Google Chat conversations.",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 16
+      },
+      {
+        "key": "turnTimeoutSec",
+        "title": "Turn Timeout (seconds)",
+        "description": "Maximum wait time before marking a turn overdue while continuing to track the request receipt.",
+        "type": "integer",
+        "default": 600,
+        "minimum": 30,
+        "maximum": 3600
+      },
+      {
+        "key": "needsYouPollIntervalSec",
+        "title": "Needs-You & Outbox Poll Interval (seconds)",
+        "description": "Polling interval for reconciling bot Needs-you items and the paired item outbox.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "orcaBinPath",
+        "title": "Orca CLI Path Override",
+        "description": "Optional absolute path to the Orca CLI binary (leave empty to auto-detect).",
+        "type": "string",
+        "default": "",
+        "placeholder": "/Applications/Orca.app/Contents/Resources/bin/orca"
+      },
+      {
+        "key": "gcloudBinPath",
+        "title": "gcloud CLI Path Override",
+        "description": "Optional absolute path to the Google Cloud CLI binary (only needed for in-plugin GCP setup).",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/homebrew/bin/gcloud"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
