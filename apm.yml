@@ -1,0 +1,23 @@
+name: orca-gchat
+version: 1.0.0
+description: Workspace-scoped APM configuration for orca-gchat (claude, codex, kiro, antigravity)
+targets:
+  - claude
+  - codex
+  - kiro
+  - antigravity
+dependencies:
+  apm:
+    - path: ./.apm/packages/orca-gchat-skills
+      targets:
+        - claude
+        - codex
+        - kiro
+        - antigravity
+    - path: ./.apm/packages/orca-gchat-commands
+      targets:
+        - claude
+        - kiro
+    - path: ./.apm/packages/orca-gchat-steering
+      targets:
+        - kiro

@@ -28,3 +28,11 @@ orca plugin test . --json
 orca plugin check . --json
 orca plugin dev reload . --json
 ```
+
+## Documentation & Contributing
+
+- [docs/setup-google-chat.md](docs/setup-google-chat.md) — installation, GCP provisioning, migration, and paired item outbox usage
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — architecture and core design principles
+- [CONTRIBUTING.md](CONTRIBUTING.md) — safe local dev loop, testing, privacy rules, and release workflow
+- [AGENTS.md](AGENTS.md) — module map, invariants, and verification rules for coding agents
+- [.apm/README.md](.apm/README.md) — workspace Microsoft APM workflow across Claude Code, Codex, Kiro, and Antigravity

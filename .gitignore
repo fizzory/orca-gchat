@@ -7,3 +7,14 @@ infra/terraform/*.tfstate
 infra/terraform/*.tfstate.*
 infra/terraform/*.tfvars
 infra/terraform/.terraform.lock.hcl
+
+# Microsoft APM dependencies & generated agent targets
+# Canonical sources live in .apm/packages/ and apm.yml; regenerate with `apm install`.
+apm_modules/
+/.claude/skills/
+/.claude/commands/
+/.agents/skills/
+/.kiro/skills/
+/.kiro/prompts/
+/.kiro/steering/
+/.apm/packages/**/*-workspace/

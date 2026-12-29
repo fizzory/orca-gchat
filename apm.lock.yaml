@@ -1,0 +1,293 @@
+lockfile_version: '4'
+apm_version: 1.0.0
+manifest_targets:
+- antigravity
+- claude
+- codex
+- kiro
+dependencies:
+- repo_url: _local/orca-gchat-commands
+  name: orca-gchat-commands
+  version: 1.0.0
+  package_type: apm_package
+  deployed_files:
+  - .claude/commands/release.md
+  - .claude/commands/verify.md
+  - .kiro/prompts/release.md
+  - .kiro/prompts/verify.md
+  deployed_file_hashes:
+    .claude/commands/release.md: sha256:52def5ecdaf901ef9c2f0d5a16263c035ff41d0849ccda81e55898265500c182
+    .claude/commands/verify.md: sha256:5b4ba9467e3920d5fe5670f053e989819105b100f00712c218251f176702eb68
+    .kiro/prompts/release.md: sha256:28bc3566f696696b61acb5c9b6c49b583258310512a094e8f92cb3f9abeb7d83
+    .kiro/prompts/verify.md: sha256:3c519ec420b36f2ecac5db50c17e139aa78df26d571a6c484ac5258ec97ba829
+  source: local
+  local_path: ./.apm/packages/orca-gchat-commands
+  content_hash: sha256:56aea1f9dd82528a0d457c0f9a35fffb459c99561e66269d23e780f48a4656ae
+  target_subset:
+  - claude
+  - kiro
+- repo_url: _local/orca-gchat-skills
+  name: orca-gchat-skills
+  version: 1.0.0
+  package_type: apm_package
+  deployed_files:
+  - .agents/skills/orca-gchat-dev
+  - .agents/skills/orca-gchat-dev/SKILL.md
+  - .agents/skills/orca-gchat-dev/references/invariants-and-modules.md
+  - .agents/skills/orca-gchat-release
+  - .agents/skills/orca-gchat-release/SKILL.md
+  - .agents/skills/orca-gchat-release/references/release-checklist.md
+  - .claude/skills/orca-gchat-dev
+  - .claude/skills/orca-gchat-dev/SKILL.md
+  - .claude/skills/orca-gchat-dev/references/invariants-and-modules.md
+  - .claude/skills/orca-gchat-release
+  - .claude/skills/orca-gchat-release/SKILL.md
+  - .claude/skills/orca-gchat-release/references/release-checklist.md
+  - .kiro/skills/orca-gchat-dev
+  - .kiro/skills/orca-gchat-dev/SKILL.md
+  - .kiro/skills/orca-gchat-dev/references/invariants-and-modules.md
+  - .kiro/skills/orca-gchat-release
+  - .kiro/skills/orca-gchat-release/SKILL.md
+  - .kiro/skills/orca-gchat-release/references/release-checklist.md
+  deployed_file_hashes:
+    .agents/skills/orca-gchat-dev/SKILL.md: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+    .agents/skills/orca-gchat-dev/references/invariants-and-modules.md: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+    .agents/skills/orca-gchat-release/SKILL.md: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+    .agents/skills/orca-gchat-release/references/release-checklist.md: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+    .claude/skills/orca-gchat-dev/SKILL.md: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+    .claude/skills/orca-gchat-dev/references/invariants-and-modules.md: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+    .claude/skills/orca-gchat-release/SKILL.md: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+    .claude/skills/orca-gchat-release/references/release-checklist.md: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+    .kiro/skills/orca-gchat-dev/SKILL.md: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+    .kiro/skills/orca-gchat-dev/references/invariants-and-modules.md: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+    .kiro/skills/orca-gchat-release/SKILL.md: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+    .kiro/skills/orca-gchat-release/references/release-checklist.md: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+  source: local
+  local_path: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:a3af5156f320c729ff512353355e2c189e84855d4c2090f3da1f5ad0d7d65dc6
+  target_subset:
+  - antigravity
+  - claude
+  - codex
+  - kiro
+- repo_url: _local/orca-gchat-steering
+  name: orca-gchat-steering
+  version: 1.0.0
+  package_type: apm_package
+  deployed_files:
+  - .kiro/steering/orca-gchat.md
+  deployed_file_hashes:
+    .kiro/steering/orca-gchat.md: sha256:0ef61967c76128978cddd0dd856f47723cae0de2deeda0d64bce3ab52664dc0d
+  source: local
+  local_path: ./.apm/packages/orca-gchat-steering
+  content_hash: sha256:7f1439768e33061b90e3bb69148e50b1cf864646213b6ded3d52018988bbe5bc
+  target_subset:
+  - kiro
+deployments:
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-dev
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-dev/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-dev/references/invariants-and-modules.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-release
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-release/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+- kind: project-relative
+  target: antigravity
+  value: .agents/skills/orca-gchat-release/references/release-checklist.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+- kind: project-relative
+  target: claude
+  value: .claude/commands/release.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-commands
+  active_owner: ./.apm/packages/orca-gchat-commands
+  content_hash: sha256:52def5ecdaf901ef9c2f0d5a16263c035ff41d0849ccda81e55898265500c182
+- kind: project-relative
+  target: claude
+  value: .claude/commands/verify.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-commands
+  active_owner: ./.apm/packages/orca-gchat-commands
+  content_hash: sha256:5b4ba9467e3920d5fe5670f053e989819105b100f00712c218251f176702eb68
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-dev
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-dev/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-dev/references/invariants-and-modules.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-release
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-release/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+- kind: project-relative
+  target: claude
+  value: .claude/skills/orca-gchat-release/references/release-checklist.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+- kind: project-relative
+  target: kiro
+  value: .kiro/prompts/release.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-commands
+  active_owner: ./.apm/packages/orca-gchat-commands
+  content_hash: sha256:28bc3566f696696b61acb5c9b6c49b583258310512a094e8f92cb3f9abeb7d83
+- kind: project-relative
+  target: kiro
+  value: .kiro/prompts/verify.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-commands
+  active_owner: ./.apm/packages/orca-gchat-commands
+  content_hash: sha256:3c519ec420b36f2ecac5db50c17e139aa78df26d571a6c484ac5258ec97ba829
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-dev
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-dev/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:98c11c00304e73b4915a5600bb46fb59a9c887a013da4157cacee7a600aead81
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-dev/references/invariants-and-modules.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:5028e8f2f972468939619748e3786818bc46c12e72f39280329d5a0503383e82
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-release
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: null
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-release/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:aea08f0dbcaa5ec12cd4a5da248663c0c00dd5daec3efb12aa3e21f3eb860e81
+- kind: project-relative
+  target: kiro
+  value: .kiro/skills/orca-gchat-release/references/release-checklist.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-skills
+  active_owner: ./.apm/packages/orca-gchat-skills
+  content_hash: sha256:1e0eb8881dd626fb0a0cc285fa3f28d2a7f23dd1bd533b202e25adb6fbf986b9
+- kind: project-relative
+  target: kiro
+  value: .kiro/steering/orca-gchat.md
+  runtime: null
+  scope: project
+  owners:
+  - ./.apm/packages/orca-gchat-steering
+  active_owner: ./.apm/packages/orca-gchat-steering
+  content_hash: sha256:0ef61967c76128978cddd0dd856f47723cae0de2deeda0d64bce3ab52664dc0d
