@@ -279,7 +279,6 @@ test('pairing: unambiguous code, rejects backlog & unverified DM, distinguishes 
       }
     },
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 

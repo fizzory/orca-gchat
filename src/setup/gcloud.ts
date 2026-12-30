@@ -176,23 +176,6 @@ function isContextAwareAccessText(text: string): boolean {
 }
 
 function isGcloudReauthText(text: string): boolean {
-  const lower = text.toLowerCase()
-  if (isContextAwareAccessText(lower)) return false
-  if (lower.includes('--cred-file') || lower.includes('activate-service-account')) {
-    return false
-  }
-  if (
-    lower.includes('reauth is required') ||
-    lower.includes('invalid_rapt') ||
-    lower.includes('token has been expired or revoked') ||
-    lower.includes('invalid authentication credentials') ||
-    lower.includes('does not have any valid credentials') ||
-    lower.includes('insufficient authentication scopes') ||
-    lower.includes('google cloud session expired') ||
-    /\bunauthenticated\b/.test(lower)
-  ) {
-    return true
-  }
   return isReauthErrorText(text)
 }
 
