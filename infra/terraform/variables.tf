@@ -33,7 +33,13 @@ variable "runtime_sa_name" {
 }
 
 variable "keyless_operator_email" {
-  description = "Optional Google operator email granted roles/iam.serviceAccountTokenCreator for keyless mode."
+  description = "Optional Google operator email (user or *.gserviceaccount.com service account) granted roles/iam.serviceAccountTokenCreator on the runtime SA and roles/serviceusage.serviceUsageConsumer on the project for keyless mode."
   type        = string
   default     = ""
+}
+
+variable "enable_classic_chat_publisher" {
+  description = "When true, also grants roles/pubsub.publisher on the events topic to chat-api-push@system.gserviceaccount.com for classic (non-Workspace Add-on) Google Chat apps."
+  type        = bool
+  default     = false
 }
