@@ -818,7 +818,7 @@ test('panel Active Threads search expands in place, filters bot threads, clears 
   }
 })
 
-test('panel Connection <dialog> supports Check, Probe, Export, auth recovery (Q5), and Disconnect alertdialog', async () => {
+test('panel Connection <dialog> supports Check, Probe, Export, auth recovery (Q5), and Disconnect group', async () => {
   const { doc, restore } = setupFakeDom()
   try {
     const snap = getScenarioSnapshot('connected')

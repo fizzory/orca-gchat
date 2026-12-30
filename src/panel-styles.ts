@@ -801,7 +801,7 @@ details[open] .og-disclosure-chev {
   font-weight: 700;
   font-size: 12px;
   color: #ffffff;
-  background: #334155;
+  background: #475569;
   flex: none;
 }
 

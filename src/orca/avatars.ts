@@ -36,7 +36,7 @@ const MACOS_ASSETS_DIR = '/Applications/Orca.app/Contents/Resources/app.asar.unp
 
 // All fills keep >= 4.5:1 contrast with #ffffff monogram text.
 const INITIALS_PALETTE = [
-  '#334155',
+  '#475569',
   '#1e40af',
   '#0f766e',
   '#6d28d9',

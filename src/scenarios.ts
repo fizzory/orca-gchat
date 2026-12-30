@@ -44,7 +44,7 @@ const BASE_BOTS: BotOption[] = [
     avatar: {
       kind: 'initials',
       initials: 'OB',
-      backgroundColor: '#334155'
+      backgroundColor: '#475569'
     }
   },
   {

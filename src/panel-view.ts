@@ -10,7 +10,7 @@ import type {
 } from './protocol'
 
 const INITIALS_PALETTE = [
-  '#334155',
+  '#475569',
   '#1e40af',
   '#0f766e',
   '#6d28d9',
@@ -274,10 +274,6 @@ export function getBotMetaStatus(section: BotSection): string {
   if (section.hasOfflineRoute) return 'Offline'
   if (section.bot.paused) return 'Paused'
   return 'Online'
-}
-
-export function getBotMetaSummary(section: BotSection): string {
-  return `${section.bot.hostLabel} · ${getBotMetaStatus(section)} · ${formatBotCounts(section.routeCount, section.threadCount)}`
 }
 
 export type UndoTimerHandle = unknown
