@@ -1,6 +1,7 @@
 // Offline unit tests for Phase 3 Paired Item Outbox and bi-directional needs_you reconciliation.
 import { assert, test } from 'orca/testing'
-import type { ChatMessagePayload, TransportAdapter } from '../gchat/transport'
+import { AuthError } from '../gchat/auth'
+import { ChatApiError, type ChatMessagePayload, type TransportAdapter } from '../gchat/transport'
 import type { BotItemEvent, BotItemSummary, OrcaBridge } from '../orca/bridge'
 import {
   makeOutboxCardId,
@@ -93,7 +94,6 @@ test('outbox: posts proactive thread and ask_card only for matching bot actor, r
     patchMessage: async (name) => ({ name, threadName: null, text: '' }),
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -210,7 +210,6 @@ test('outbox: mirrors mapped needs_you read-only, skips unmapped Home chat, reco
     },
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -355,7 +354,6 @@ test('outbox: DM routes post mirrored needs_you cards and ask_card flat without 
     patchMessage: async (name) => ({ name, threadName: null, text: '' }),
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -471,7 +469,6 @@ test('outbox P0 #1: enforces item.chatId match, cross-route isolation, Space thr
     patchMessage: async (name) => ({ name, threadName: null, text: '' }),
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -694,7 +691,6 @@ test('outbox P1 #4, #5, #6, #7 & P2: collision-free IDs, showBotItem pagination,
     },
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -821,7 +817,6 @@ test('outbox P2 & P1 #7: isolates per-item mirror create errors, logs showBotIte
     patchMessage: async (name) => ({ name, threadName: null, text: '' }),
     getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async () => ({ threadName: null, messageNames: [] })
   }
 
@@ -867,4 +862,146 @@ test('outbox P2 & P1 #7: isolates per-item mirror create errors, logs showBotIte
   assert.deepEqual(createdThreads, ['spaces/OPS/threads/T2'])
   assert.ok(logs.some((l) => l.includes('needs_you mirror create failed (item #90)')))
   assert.ok(logs.some((l) => l.includes('outbox show failed (item #90): show CLI boom')))
+})
+
+test('GCP-38 (Audit #25): outbox handles Chat 401, 403, 404, and token refresh failures without corrupting watermarks or crashing polling', async () => {
+  const store = await makeStoreWithRoute()
+  await store.update((s) => {
+    s.pendingCards['ny-existing'] = {
+      cardId: 'ny-existing',
+      kind: 'needs_you_readonly',
+      revision: 1,
+      connectionId: 'c1',
+      routeId: 'r1',
+      spaceName: 'spaces/OPS',
+      threadName: 'spaces/OPS/threads/T0',
+      messageName: 'spaces/OPS/messages/NY_OPEN',
+      chatId: 'mapped-chat-1',
+      environment: 'infra-box',
+      botId: 'bot-ops',
+      botName: 'OpsBot',
+      title: 'Existing card',
+      decisions: [],
+      itemNumber: 300,
+      itemUid: 'u-300',
+      questionEventId: 'q-300',
+      status: 'open',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    }
+  })
+
+  const outboxPayload = JSON.stringify({
+    version: 1,
+    opId: 'op-auth-test',
+    type: 'post_thread',
+    spaceName: 'spaces/OPS',
+    text: 'Hello after auth recovery'
+  })
+
+  const bridge = {
+    listBotItems: async () => ({
+      items: [
+        {
+          id: 300,
+          uid: 'u-300',
+          status: 'done',
+          title: 'Existing card',
+          version: 2,
+          lastEventId: 'e-300-done',
+          chatId: 'mapped-chat-1'
+        },
+        {
+          id: 301,
+          uid: 'u-301',
+          status: 'needs_you',
+          title: 'New mirror item',
+          version: 1,
+          lastEventId: 'e-301',
+          chatId: 'mapped-chat-1',
+          question: { eventId: 'q-301', text: 'Approve?', decisions: [] }
+        }
+      ],
+      nextCursor: null
+    }),
+    showBotItem: async ({ itemId }: { itemId: number }) => {
+      if (itemId === 300) {
+        return { item: null, events: [], nextCursor: null }
+      }
+      return {
+        item: null,
+        events: [
+          {
+            eventId: 'e-301',
+            kind: 'commented',
+            actor: { kind: 'bot', botId: 'bot-ops', chatId: 'mapped-chat-1' },
+            data: { text: `\`\`\`${OUTBOX_FENCE_TAG}\n${outboxPayload}\n\`\`\`` }
+          }
+        ],
+        nextCursor: null
+      }
+    }
+  } as unknown as OrcaBridge
+
+  const logs: string[] = []
+  let mode: 'token_fail' | '401' | '403' | '404' | 'ok' = 'token_fail'
+  const created: ChatMessagePayload[] = []
+  const patched: ChatMessagePayload[] = []
+
+  const transport: TransportAdapter = {
+    createMessage: async (spaceName, body) => {
+      if (mode === '401') throw new ChatApiError(401, 'Chat messages.create failed (HTTP 401): unauthorized')
+      if (mode === '403') throw new ChatApiError(403, 'Chat messages.create failed (HTTP 403): forbidden')
+      if (mode === '404') throw new ChatApiError(404, 'Chat messages.create failed (HTTP 404): not found')
+      created.push(body)
+      return { name: `${spaceName}/messages/OK${created.length}`, threadName: `${spaceName}/threads/T0`, text: body.text ?? '' }
+    },
+    patchMessage: async (name, body) => {
+      if (mode === '401') throw new ChatApiError(401, 'Chat messages.patch failed (HTTP 401): unauthorized')
+      if (mode === '403') throw new ChatApiError(403, 'Chat messages.patch failed (HTTP 403): forbidden')
+      if (mode === '404') throw new ChatApiError(404, 'Chat messages.patch failed (HTTP 404): not found')
+      patched.push(body)
+      return { name, threadName: null, text: '' }
+    },
+    getSpace: async (name) => ({ name, displayName: '', spaceType: 'SPACE', singleUserBotDm: false }),
+    findDirectMessage: async () => null,
+    postChunked: async () => ({ threadName: null, messageNames: [] })
+  }
+
+  const poller = new OutboxPoller({
+    store,
+    bridge,
+    getTransport: async () => {
+      if (mode === 'token_fail') {
+        throw new AuthError('reauth_required', 'Google Cloud session expired')
+      }
+      return transport
+    },
+    onLog: (m) => logs.push(m)
+  })
+
+  for (const failureMode of ['token_fail', '401', '403', '404'] as const) {
+    mode = failureMode
+    await poller.pollOnce()
+    const st = await store.load()
+    const wm = st.outboxWatermarks['infra-box:bot-ops']
+    assert.equal(wm?.itemLastEventId?.['301'], undefined, `watermark must not advance on ${failureMode}`)
+    assert.equal(wm?.operationIds?.includes('op-auth-test') ?? false, false, `opId must not record on ${failureMode}`)
+    assert.equal(st.pendingCards['ny-existing'].status, 'open', `card must stay open on ${failureMode}`)
+  }
+
+  assert.ok(logs.some((l) => l.includes('outbox transport unavailable')))
+  assert.ok(logs.some((l) => l.includes('401')))
+  assert.ok(logs.some((l) => l.includes('403')))
+  assert.ok(logs.some((l) => l.includes('404')))
+
+  // Once auth/Chat recovers, outbox delivers and reconciles cleanly!
+  mode = 'ok'
+  await poller.pollOnce()
+  assert.equal(created.length, 2) // 1 needs_you mirror + 1 post_thread
+  assert.equal(patched.length, 1) // 1 reconciled locked card
+  const finalState = await store.load()
+  assert.equal(finalState.outboxWatermarks['infra-box:bot-ops'].itemLastEventId['301'], 'e-301')
+  assert.ok(finalState.outboxWatermarks['infra-box:bot-ops'].operationIds.includes('op-auth-test'))
+  assert.equal(finalState.pendingCards['ny-existing'].status, 'closed')
 })

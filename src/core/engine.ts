@@ -15,7 +15,7 @@ import {
   type PubSubLoopTelemetry,
   type PubSubReceivedMessage
 } from '../gchat/pubsub'
-import type { TransportAdapter } from '../gchat/transport'
+import { ChatApiError, type TransportAdapter } from '../gchat/transport'
 import { BridgeError, buildBridgedPrompt, type OrcaBridge } from '../orca/bridge'
 import type {
   ConnectorStore,
@@ -147,6 +147,8 @@ export class ConnectorEngine {
   private readonly sessionChains = new Map<string, Promise<void>>()
   private readonly dmVerifyCache = new Map<string, boolean>()
   private readonly deniedCooldown = new Map<string, number>()
+  private readonly inFlightTurns = new Set<string>()
+  private readonly retriableTurns = new Set<string>()
   private readonly semaphore = new Semaphore(2)
   private lastTelemetry: PubSubLoopTelemetry | null = null
   private disposed = false
@@ -229,6 +231,9 @@ export class ConnectorEngine {
                 }
               })
               .catch(() => {})
+            if (telemetry.running && telemetry.consecutiveErrors === 0 && this.retriableTurns.size > 0) {
+              void this.recoverIncompleteTurns(conn.id).catch(() => {})
+            }
           }
           this.deps.onStateChanged?.()
         },
@@ -366,17 +371,18 @@ export class ConnectorEngine {
       if (claimed) return true
     }
 
+    // 2. While paused, NEVER ACK messages that did not match an active pairing challenge.
+    const snapshot = await this.deps.store.load()
+    if (snapshot.connection?.desiredState !== 'running') {
+      return false
+    }
+
     // Swallow stale/unmatched pairing codes so they never leak into an Orca bot prompt.
     const candidateCode = (event.argumentText || event.text).trim()
     if (PAIRING_CODE_RE.test(candidateCode)) {
       return true
     }
 
-    // 2. Route lookup (strictly connection + spaceName).
-    const snapshot = await this.deps.store.load()
-    if (snapshot.connection?.desiredState !== 'running') {
-      return true
-    }
     const route = snapshot.routes.find(
       (r) => r.connectionId === conn.id && r.spaceName === event.spaceName
     )
@@ -386,15 +392,22 @@ export class ConnectorEngine {
     if (event.spaceType === 'SPACE') {
       if (!event.hasBotMention && !event.isResetCommand) return true
     } else if (event.spaceType === 'DIRECT_MESSAGE') {
-      const verifiedDm = await this.verifySingleUserBotDm(conn, event)
-      if (!verifiedDm) return true
+      const dmCheck = await this.verifySingleUserBotDm(conn, event)
+      if (dmCheck.status === 'check_failed') {
+        return false
+      }
+      if (dmCheck.status === 'not_bot_dm') {
+        return true
+      }
     } else {
       return true
     }
 
     // 4. Canonical users/<id> allow-list gate.
     if (!route.allowedUsers.some((u) => u.id === event.senderId)) {
-      await this.maybeNotifyDenied(conn, event)
+      if (route.allowedUsers.length > 0) {
+        await this.maybeNotifyDenied(conn, event)
+      }
       return true
     }
 
@@ -477,24 +490,36 @@ export class ConnectorEngine {
   private async verifySingleUserBotDm(
     conn: StoredConnection,
     event: NormalizedMessageEvent
-  ): Promise<boolean> {
+  ): Promise<
+    | { status: 'verified' }
+    | { status: 'not_bot_dm' }
+    | { status: 'check_failed'; error: string }
+  > {
     if (event.singleUserBotDm === true) {
       this.dmVerifyCache.set(event.spaceName, true)
-      return true
+      return { status: 'verified' }
     }
     if (event.singleUserBotDm === false) {
-      return false
+      return { status: 'not_bot_dm' }
     }
     const cached = this.dmVerifyCache.get(event.spaceName)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      return cached ? { status: 'verified' } : { status: 'not_bot_dm' }
+    }
     try {
       const transport = await this.getTransport(conn)
       const info = await transport.getSpace(event.spaceName)
-      const ok = info.spaceType === 'DIRECT_MESSAGE' && info.singleUserBotDm
+      let ok = info.spaceType === 'DIRECT_MESSAGE' && info.singleUserBotDm
+      if (!ok) {
+        const dm = await transport.findDirectMessage(event.senderId)
+        ok = Boolean(dm && dm.name === event.spaceName && dm.singleUserBotDm)
+      }
       this.dmVerifyCache.set(event.spaceName, ok)
-      return ok
-    } catch {
-      return false
+      return ok ? { status: 'verified' } : { status: 'not_bot_dm' }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      this.deps.onLog?.(`dm verification failed (${event.spaceName}): ${errMsg}`)
+      return { status: 'check_failed', error: errMsg }
     }
   }
 
@@ -559,7 +584,8 @@ export class ConnectorEngine {
         (e) =>
           e.connectionId === connectionId &&
           e.stage !== 'done' &&
-          e.stage !== 'failed'
+          e.stage !== 'failed' &&
+          !this.inFlightTurns.has(e.dedupKey)
       )
       .sort((a, b) => a.updatedAt - b.updatedAt)
     for (const entry of pending) {
@@ -567,20 +593,54 @@ export class ConnectorEngine {
     }
   }
 
+  private isPermanentChatError(err: unknown): boolean {
+    return err instanceof ChatApiError && (err.status === 403 || err.status === 404)
+  }
+
   private async executeTurn(dedupKey: string): Promise<void> {
+    if (this.inFlightTurns.has(dedupKey)) return
+    this.inFlightTurns.add(dedupKey)
+    try {
+      await this.executeTurnInternal(dedupKey)
+    } finally {
+      this.inFlightTurns.delete(dedupKey)
+    }
+  }
+
+  private async executeTurnInternal(dedupKey: string): Promise<void> {
     const snap = await this.deps.store.load()
     const conn = snap.connection
     const entry = snap.dedupJournal[dedupKey]
-    if (!conn || !entry || entry.stage === 'done' || entry.stage === 'failed') return
+    if (!conn || !entry || entry.stage === 'done' || entry.stage === 'failed') {
+      this.retriableTurns.delete(dedupKey)
+      return
+    }
     const route = snap.routes.find((r) => r.id === entry.routeId)
     if (!route) {
+      this.retriableTurns.delete(dedupKey)
       await this.deps.store.update((s) => {
         if (s.dedupJournal[dedupKey]) s.dedupJournal[dedupKey].stage = 'failed'
       })
       return
     }
 
-    const transport = await this.getTransport(conn)
+    let transport: TransportAdapter
+    try {
+      transport = await this.getTransport(conn)
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      this.retriableTurns.add(dedupKey)
+      this.deps.onLog?.(`transport unavailable (${dedupKey}): ${errMsg}`)
+      await this.deps.store.update((s) => {
+        const cur = s.dedupJournal[dedupKey]
+        if (cur) {
+          cur.lastError = errMsg
+          cur.updatedAt = this.now()
+        }
+      })
+      return
+    }
+
     const settings = (await this.deps.getSettings?.()) ?? {
       maxConcurrentSessions: 2,
       turnTimeoutSec: 600
@@ -590,15 +650,22 @@ export class ConnectorEngine {
     if (entry.stage === 'chunks_posted' && entry.chunks && entry.chunkRequestIds) {
       try {
         await this.deliverChunksAndFinish(conn, route, entry, transport)
+        this.retriableTurns.delete(dedupKey)
       } catch (err) {
-        this.deps.onLog?.(
-          `chunk delivery resume failed (${dedupKey}): ${err instanceof Error ? err.message : String(err)}`
-        )
+        const errMsg = err instanceof Error ? err.message : String(err)
+        const permanent = this.isPermanentChatError(err)
+        if (permanent) {
+          this.retriableTurns.delete(dedupKey)
+        } else {
+          this.retriableTurns.add(dedupKey)
+        }
+        this.deps.onLog?.(`chunk delivery resume failed (${dedupKey}): ${errMsg}`)
         await this.deps.store.update((s) => {
           const cur = s.dedupJournal[dedupKey]
           if (cur) {
-            cur.lastError = err instanceof Error ? err.message : String(err)
+            cur.lastError = errMsg
             cur.updatedAt = this.now()
+            if (permanent) cur.stage = 'failed'
           }
         })
       }
@@ -613,27 +680,50 @@ export class ConnectorEngine {
       const placeholderReqId =
         entry.placeholderRequestId ?? sanitizeRequestId(`ph-${entry.turnToken}`)
       const replyThreadName = isDm ? undefined : (threadName ?? undefined)
-      const created = await transport.createMessage(
-        entry.spaceName,
-        { text: `${route.botName} — working on it…` },
-        {
-          threadName: replyThreadName,
-          replyOption: replyThreadName ? 'REPLY_MESSAGE_OR_FAIL' : undefined,
-          requestId: placeholderReqId,
-          priority: 'normal'
+      try {
+        const created = await transport.createMessage(
+          entry.spaceName,
+          { text: `${route.botName} — working on it…` },
+          {
+            threadName: replyThreadName,
+            replyOption: replyThreadName ? 'REPLY_MESSAGE_OR_FAIL' : undefined,
+            requestId: placeholderReqId,
+            priority: 'normal'
+          }
+        )
+        placeholderMessageName = created.name
+        threadName = isDm ? null : (threadName ?? created.threadName)
+        this.retriableTurns.delete(dedupKey)
+        await this.deps.store.update((s) => {
+          const cur = s.dedupJournal[dedupKey]
+          if (!cur) return
+          cur.stage = 'placeholder_posted'
+          cur.placeholderMessageName = placeholderMessageName
+          cur.placeholderRequestId = placeholderReqId
+          cur.threadName = threadName
+          cur.updatedAt = this.now()
+        })
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        const permanent = this.isPermanentChatError(err)
+        if (permanent) {
+          this.retriableTurns.delete(dedupKey)
+        } else {
+          this.retriableTurns.add(dedupKey)
         }
-      )
-      placeholderMessageName = created.name
-      threadName = isDm ? null : (threadName ?? created.threadName)
-      await this.deps.store.update((s) => {
-        const cur = s.dedupJournal[dedupKey]
-        if (!cur) return
-        cur.stage = 'placeholder_posted'
-        cur.placeholderMessageName = placeholderMessageName
-        cur.placeholderRequestId = placeholderReqId
-        cur.threadName = threadName
-        cur.updatedAt = this.now()
-      })
+        this.deps.onLog?.(`placeholder post failed (${dedupKey}): ${errMsg}`)
+        await this.deps.store.update((s) => {
+          const cur = s.dedupJournal[dedupKey]
+          if (!cur) return
+          cur.placeholderRequestId = placeholderReqId
+          cur.lastError = errMsg
+          cur.updatedAt = this.now()
+          if (permanent) {
+            cur.stage = 'failed'
+          }
+        })
+        return
+      }
     }
 
     // Step B: Resolve chatId (launch fresh structured chat if needed) before entering session FIFO.
@@ -917,12 +1007,19 @@ export class ConnectorEngine {
       const latestSnap = await this.deps.store.load()
       const latestStage = latestSnap.dedupJournal[dedupKey]?.stage
       if (latestStage === 'chunks_posted') {
-        // Preserve resumable chunks_posted state and avoid overwriting an already-delivered reply.
+        const permanent = this.isPermanentChatError(err)
+        if (permanent) {
+          this.retriableTurns.delete(dedupKey)
+        } else {
+          this.retriableTurns.add(dedupKey)
+        }
+        // Preserve resumable chunks_posted state on transient errors; fail permanent 403/404.
         await this.deps.store.update((s) => {
           const cur = s.dedupJournal[dedupKey]
           if (cur) {
             cur.lastError = errMsg
             cur.updatedAt = this.now()
+            if (permanent) cur.stage = 'failed'
           }
         })
         return
@@ -1007,8 +1104,11 @@ export class ConnectorEngine {
 
     const dedupKey = `${conn.id}:click:${cardId}:${revision}:${event.actorId}:${messageId}`
     const snap = await this.deps.store.load()
-    if (snap.connection?.id !== conn.id || snap.connection.desiredState !== 'running') {
+    if (snap.connection?.id !== conn.id) {
       return true
+    }
+    if (snap.connection.desiredState !== 'running') {
+      return false
     }
     if (snap.dedupJournal[dedupKey]) return true
     const route = snap.routes.find(

@@ -23,6 +23,61 @@ test('binary resolution prioritizes settings override, env, well-known paths, an
   assert.equal(resolveGcloudBinary('', { PATH: '/usr/bin' }, 'darwin', exists).resolved, '/opt/homebrew/bin/gcloud')
 })
 
+test('GCP-32: resolveGcloudBinary supports Linux snap/usr-lib, Windows gcloud.cmd paths, and missing override reason', () => {
+  // Missing settings.gcloudBinPath preserves structured error reason.
+  const missingOverride = resolveGcloudBinary('/no/such/gcloud', {}, 'linux', () => false)
+  assert.deepEqual(missingOverride, {
+    resolved: null,
+    source: 'settings.gcloudBinPath missing: /no/such/gcloud'
+  })
+
+  // Linux snap fallback.
+  const snapRes = resolveGcloudBinary('', { PATH: '/usr/bin' }, 'linux', (p) => p === '/snap/bin/gcloud')
+  assert.deepEqual(snapRes, { resolved: '/snap/bin/gcloud', source: 'well-known' })
+
+  // Linux Debian/Ubuntu apt fallback.
+  const aptRes = resolveGcloudBinary(
+    '',
+    { PATH: '/usr/bin' },
+    'linux',
+    (p) => p === '/usr/lib/google-cloud-sdk/bin/gcloud'
+  )
+  assert.deepEqual(aptRes, { resolved: '/usr/lib/google-cloud-sdk/bin/gcloud', source: 'well-known' })
+
+  // Windows gcloud.cmd via Path (mixed-case Windows env) with ';' delimiter.
+  const winPathRes = resolveGcloudBinary(
+    '',
+    { Path: 'C:\\Windows\\System32;C:\\Tools\\gcloud\\bin\\' },
+    'win32',
+    (p) => p === 'C:\\Tools\\gcloud\\bin\\gcloud.cmd'
+  )
+  assert.deepEqual(winPathRes, { resolved: 'C:\\Tools\\gcloud\\bin\\gcloud.cmd', source: 'PATH' })
+
+  // Windows LOCALAPPDATA fallback.
+  const winLocalAppDataRes = resolveGcloudBinary(
+    '',
+    { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },
+    'win32',
+    (p) => p === 'C:\\Users\\dev\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd'
+  )
+  assert.deepEqual(winLocalAppDataRes, {
+    resolved: 'C:\\Users\\dev\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd',
+    source: 'well-known'
+  })
+
+  // Windows Program Files fallback.
+  const winProgramFilesRes = resolveGcloudBinary(
+    '',
+    { ProgramFiles: 'C:\\Program Files' },
+    'win32',
+    (p) => p === 'C:\\Program Files\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd'
+  )
+  assert.deepEqual(winProgramFilesRes, {
+    resolved: 'C:\\Program Files\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd',
+    source: 'well-known'
+  })
+})
+
 test('buildBridgedPrompt keeps owner solo chats verbatim and adds compact trailing attribution otherwise', () => {
   assert.equal(
     buildBridgedPrompt({
