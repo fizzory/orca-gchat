@@ -2859,7 +2859,38 @@ export function mountPanel(
     const provBusy = isBusy('provision')
     const signInBusy = isBusy('signin')
     const discBusy = isBusy('discovery')
-    const effectiveManual = manualProjectMode || cur.projects.length === 0
+    const cliMissing =
+      cur.preflight.state === 'error' && /not installed/i.test(cur.preflight.summary)
+    const needsSignIn =
+      !cliMissing && (!cur.gcloudSignedInAccount || cur.preflight.state === 'signed-out')
+    const effectiveManual =
+      !cliMissing && !needsSignIn && (manualProjectMode || cur.projects.length === 0)
+
+    const triggerSignIn = () => {
+      void request(
+        'signin',
+        () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: 120_000 }),
+        (next) => {
+          if (next.projects.length > 0) {
+            manualProjectMode = false
+            showProjectPicker = false
+          }
+          applySnap(next)
+          if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
+            setError('setup', next.inlineFeedback.text)
+            announce(next.inlineFeedback.text)
+          } else if (next.gcloudSignedInAccount) {
+            clearErrorFor('setup')
+            announce(
+              next.projects.length > 0
+                ? `Signed in as ${next.gcloudSignedInAccount}. ${next.projects.length} projects loaded.`
+                : `Signed in as ${next.gcloudSignedInAccount}`
+            )
+          }
+        },
+        'setup'
+      )
+    }
 
     const card = el('div', 'og-card og-stack-md')
     const head = el('div', 'og-section-head')
@@ -2929,209 +2960,289 @@ export function mountPanel(
     }
     card.appendChild(fieldset)
 
-    // Google account row
-    const acctRow = el('div', 'og-kv')
-    acctRow.appendChild(el('span', 'og-muted', 'Google account'))
-    if (cur.gcloudSignedInAccount) {
-      acctRow.appendChild(el('span', 'og-kv-value', cur.gcloudSignedInAccount))
-    } else {
-      const signInBtn = el('button', 'og-btn og-btn-sm')
+    // Google Cloud CLI missing / sign-in-first block
+    if (cliMissing) {
+      const cliBox = el('div', 'og-modal-callout')
+      cliBox.append(
+        el('h3', 'og-h3', 'Google Cloud CLI required'),
+        el('p', 'og-muted', 'Install gcloud so Orca can sign in and list your Google Cloud projects.')
+      )
+      const cmdBlock = el('pre', 'og-mono-block', 'brew install --cask google-cloud-sdk')
+      cmdBlock.setAttribute('dir', 'ltr')
+      cliBox.appendChild(cmdBlock)
+      const cliAct = el('div', 'og-actions-end')
+      const installBtn = el('button', 'og-btn')
+      installBtn.type = 'button'
+      installBtn.setAttribute('data-focus-id', 'setup-install-gcloud')
+      installBtn.append(el('span', '', 'Install guide'), rtlIcon('external'))
+      installBtn.addEventListener('click', () => {
+        void openExternalSafe('https://cloud.google.com/sdk/docs/install', 'setup')
+      })
+      const recheckBtn = el('button', 'og-btn og-btn-primary', discBusy ? 'Checking…' : 'Check again')
+      recheckBtn.type = 'button'
+      recheckBtn.setAttribute('data-focus-id', 'setup-recheck-gcloud')
+      recheckBtn.disabled = discBusy
+      recheckBtn.addEventListener('click', () => {
+        void request(
+          'discovery',
+          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.refreshDiscovery'),
+          (next) => {
+            applySnap(next)
+            announce('Checked for Google Cloud CLI')
+          },
+          'setup'
+        )
+      })
+      cliAct.append(installBtn, recheckBtn)
+      cliBox.appendChild(cliAct)
+      const extFallback = renderExternalFallback()
+      if (extFallback) cliBox.appendChild(extFallback)
+      card.appendChild(cliBox)
+    } else if (needsSignIn) {
+      const authBox = el('div', 'og-modal-callout')
+      if (cur.gcloudSignedInAccount) {
+        const authHead = el('div', 'og-section-head')
+        authHead.append(
+          el('span', 'og-field-label', 'Google account'),
+          el('span', 'og-badge og-badge-warn', 'Expired')
+        )
+        authBox.append(
+          authHead,
+          el('span', 'og-kv-value', cur.gcloudSignedInAccount),
+          el(
+            'p',
+            'og-muted',
+            cur.preflight.summary || 'Google Cloud session expired. Sign in again to load your projects.'
+          )
+        )
+      } else {
+        authBox.append(
+          el('h3', 'og-h3', 'Google Cloud sign-in'),
+          el(
+            'p',
+            'og-muted',
+            'Sign in with Google Cloud CLI so Orca can list your projects and configure the Chat app.'
+          )
+        )
+      }
+      const authAct = el('div', 'og-actions-end')
+      const signInBtn = el('button', 'og-btn og-btn-primary')
       signInBtn.type = 'button'
       signInBtn.setAttribute('data-focus-id', 'setup-signin-btn')
       signInBtn.disabled = signInBusy
-      signInBtn.append(el('span', '', signInBusy ? 'Signing in…' : 'Sign in to Google'), rtlIcon('external'))
-      signInBtn.addEventListener('click', () => {
-        void request(
-          'signin',
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: 120_000 }),
-          (next) => {
-            applySnap(next)
-            if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
-              setError('setup', next.inlineFeedback.text)
-              announce(next.inlineFeedback.text)
-            } else if (next.gcloudSignedInAccount) {
-              announce(`Signed in as ${next.gcloudSignedInAccount}`)
-            }
-          },
-          'setup'
-        )
-      })
-      acctRow.appendChild(signInBtn)
-    }
-    card.appendChild(acctRow)
-
-    // Project selector / manual entry
-    const projWrap = el('div', 'og-stack-sm')
-    const projLbl = el('label', 'og-field-label', effectiveManual ? 'Project ID' : 'Google Cloud project')
-    projLbl.htmlFor = effectiveManual ? 'og-manual-proj' : 'og-proj-select'
-    projWrap.appendChild(projLbl)
-
-    const selectHost = el('div', 'og-stack-sm')
-    const manualErrEl = el('p', 'og-err-text')
-    manualErrEl.id = 'og-manual-proj-err'
-    manualErrEl.setAttribute('role', 'alert')
-    const checkManualBtn = el('button', 'og-btn og-btn-sm', 'Check project')
-    checkManualBtn.type = 'button'
-    checkManualBtn.setAttribute('data-focus-id', 'setup-check-manual')
-
-    const manualFormatMsg =
-      'Use 6–30 lowercase letters, digits, or hyphens, starting with a letter and without a trailing hyphen.'
-
-    const syncManualState = () => {
-      const trimmed = manualProjectDraft.trim()
-      const invalid =
-        effectiveManual &&
-        manualProjectTouched &&
-        trimmed.length > 0 &&
-        !PROJECT_ID_RE.test(trimmed)
-      manualErrEl.textContent = invalid ? manualFormatMsg : ''
-      manualErrEl.hidden = !invalid
-      checkManualBtn.hidden = !(effectiveManual && trimmed.length > 0)
-    }
-
-    const paintProjectSelect = () => {
-      selectHost.replaceChildren()
-      const q = projectSearch.trim().toLowerCase()
-      const filtered = q
-        ? cur.projects.filter(
-            (p) => p.id.toLowerCase().includes(q) || p.displayName.toLowerCase().includes(q)
-          )
-        : cur.projects
-      const visible = filtered.slice(0, 50)
-      const selectedInList = cur.selectedProjectId
-        ? visible.some((p) => p.id === cur.selectedProjectId)
-        : false
-      const opts = visible.map((p) => ({
-        value: p.id,
-        label: `${p.id} · ${p.displayName}`
-      }))
-      if (cur.selectedProjectId && !selectedInList) {
-        opts.unshift({
-          value: cur.selectedProjectId,
-          label: `${cur.selectedProjectId} (outside filter)`,
-          disabled: false
-        })
-      }
-      const { wrap: selWrap, select } = makeSelect(
-        'og-proj-select',
-        opts,
-        cur.selectedProjectId ?? '',
-        'Select a project'
+      signInBtn.append(
+        el(
+          'span',
+          '',
+          signInBusy ? 'Signing in…' : cur.gcloudSignedInAccount ? 'Sign in again' : 'Sign in with Google'
+        ),
+        rtlIcon('external')
       )
-      select.addEventListener('change', () => {
-        showProjectPicker = false
-        manualProjectDraft = select.value
+      signInBtn.addEventListener('click', triggerSignIn)
+      authAct.appendChild(signInBtn)
+      authBox.appendChild(authAct)
+      if (!cur.gcloudSignedInAccount) {
+        authBox.appendChild(el('p', 'og-muted', 'Or run gcloud auth login in a terminal, then refresh.'))
+      }
+      card.appendChild(authBox)
+    } else {
+      const acctRow = el('div', 'og-kv')
+      acctRow.appendChild(el('span', 'og-muted', 'Google account'))
+      const acctEnd = el('div', 'og-actions-end')
+      acctEnd.appendChild(el('span', 'og-kv-value', cur.gcloudSignedInAccount!))
+      const switchBtn = el('button', 'og-btn og-btn-ghost og-btn-sm', signInBusy ? 'Signing in…' : 'Switch')
+      switchBtn.type = 'button'
+      switchBtn.setAttribute('aria-label', 'Switch Google account')
+      switchBtn.setAttribute('data-focus-id', 'setup-switch-account')
+      switchBtn.disabled = signInBusy
+      switchBtn.addEventListener('click', triggerSignIn)
+      acctEnd.appendChild(switchBtn)
+      acctRow.appendChild(acctEnd)
+      card.appendChild(acctRow)
+
+      // Project selector / manual entry (shown once signed in with a valid session)
+      const projWrap = el('div', 'og-stack-sm')
+      const projLbl = el('label', 'og-field-label', effectiveManual ? 'Project ID' : 'Google Cloud project')
+      projLbl.htmlFor = effectiveManual ? 'og-manual-proj' : 'og-proj-select'
+      projWrap.appendChild(projLbl)
+
+      const selectHost = el('div', 'og-stack-sm')
+      const manualErrEl = el('p', 'og-err-text')
+      manualErrEl.id = 'og-manual-proj-err'
+      manualErrEl.setAttribute('role', 'alert')
+      const checkManualBtn = el('button', 'og-btn og-btn-sm', 'Check project')
+      checkManualBtn.type = 'button'
+      checkManualBtn.setAttribute('data-focus-id', 'setup-check-manual')
+
+      const manualFormatMsg =
+        'Use 6–30 lowercase letters, digits, or hyphens, starting with a letter and without a trailing hyphen.'
+
+      const syncManualState = () => {
+        const trimmed = manualProjectDraft.trim()
+        const invalid =
+          effectiveManual &&
+          manualProjectTouched &&
+          trimmed.length > 0 &&
+          !PROJECT_ID_RE.test(trimmed)
+        manualErrEl.textContent = invalid ? manualFormatMsg : ''
+        manualErrEl.hidden = !invalid
+        checkManualBtn.hidden = !(effectiveManual && trimmed.length > 0)
+      }
+
+      const paintProjectSelect = () => {
+        selectHost.replaceChildren()
+        const q = projectSearch.trim().toLowerCase()
+        const filtered = q
+          ? cur.projects.filter(
+              (p) => p.id.toLowerCase().includes(q) || p.displayName.toLowerCase().includes(q)
+            )
+          : cur.projects
+        const visible = filtered.slice(0, 100)
+        const selectedInList = cur.selectedProjectId
+          ? visible.some((p) => p.id === cur.selectedProjectId)
+          : false
+        const opts = visible.map((p) => ({
+          value: p.id,
+          label: `${p.id} · ${p.displayName}`
+        }))
+        if (cur.selectedProjectId && !selectedInList) {
+          opts.unshift({
+            value: cur.selectedProjectId,
+            label: `${cur.selectedProjectId} (outside filter)`,
+            disabled: false
+          })
+        }
+        const { wrap: selWrap, select } = makeSelect(
+          'og-proj-select',
+          opts,
+          cur.selectedProjectId ?? '',
+          'Select a project'
+        )
+        select.addEventListener('change', () => {
+          showProjectPicker = false
+          manualProjectDraft = select.value
+          void request(
+            null,
+            () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: select.value }),
+            (next) => {
+              applySnap(next)
+              announce(`Checked project ${select.value}`)
+            },
+            'setup'
+          )
+        })
+        selectHost.appendChild(selWrap)
+        if (filtered.length > 100) {
+          selectHost.appendChild(
+            el('p', 'og-muted', `Showing 100 of ${filtered.length} matches — type to filter.`)
+          )
+        }
+      }
+
+      if (cur.projects.length > 5 && !effectiveManual) {
+        const filterLbl = el('label', 'og-sr-only', 'Filter projects')
+        filterLbl.htmlFor = 'og-proj-filter'
+        const filterInput = document.createElement('input')
+        filterInput.id = 'og-proj-filter'
+        filterInput.type = 'text'
+        filterInput.setAttribute('inputmode', 'search')
+        filterInput.setAttribute('data-focus-id', 'og-proj-filter')
+        filterInput.className = 'og-input'
+        filterInput.placeholder = 'Search projects…'
+        filterInput.value = projectSearch
+        filterInput.addEventListener('input', () => {
+          projectSearch = filterInput.value
+          paintProjectSelect()
+        })
+        projWrap.append(filterLbl, filterInput)
+      }
+
+      const submitManualProject = () => {
+        const trimmed = manualProjectDraft.trim()
+        if (!trimmed) return
+        manualProjectTouched = true
+        if (!PROJECT_ID_RE.test(trimmed)) {
+          syncManualState()
+          announce(manualFormatMsg)
+          return
+        }
         void request(
           null,
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: select.value }),
+          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: trimmed }),
           (next) => {
             applySnap(next)
-            announce(`Checked project ${select.value}`)
+            announce(`Checked project ${trimmed}`)
           },
           'setup'
         )
-      })
-      selectHost.appendChild(selWrap)
-    }
+      }
 
-    if (cur.projects.length > 8 && !effectiveManual) {
-      const filterLbl = el('label', 'og-sr-only', 'Filter projects')
-      filterLbl.htmlFor = 'og-proj-filter'
-      const filterInput = document.createElement('input')
-      filterInput.id = 'og-proj-filter'
-      filterInput.type = 'text'
-      filterInput.setAttribute('inputmode', 'search')
-      filterInput.setAttribute('data-focus-id', 'og-proj-filter')
-      filterInput.className = 'og-input'
-      filterInput.placeholder = 'Search projects…'
-      filterInput.value = projectSearch
-      filterInput.addEventListener('input', () => {
-        projectSearch = filterInput.value
+      if (!effectiveManual) {
         paintProjectSelect()
-      })
-      projWrap.append(filterLbl, filterInput)
-    }
-
-    const submitManualProject = () => {
-      const trimmed = manualProjectDraft.trim()
-      if (!trimmed) return
-      manualProjectTouched = true
-      if (!PROJECT_ID_RE.test(trimmed)) {
         syncManualState()
-        announce(manualFormatMsg)
-        return
-      }
-      void request(
-        null,
-        () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: trimmed }),
-        (next) => {
-          applySnap(next)
-          announce(`Checked project ${trimmed}`)
-        },
-        'setup'
-      )
-    }
-
-    if (!effectiveManual) {
-      paintProjectSelect()
-      syncManualState()
-      projWrap.appendChild(selectHost)
-    } else {
-      const manualInput = document.createElement('input')
-      manualInput.id = 'og-manual-proj'
-      manualInput.type = 'text'
-      manualInput.setAttribute('dir', 'ltr')
-      manualInput.setAttribute('data-focus-id', 'og-manual-proj')
-      manualInput.className = 'og-input'
-      manualInput.placeholder = 'example-gchat-project'
-      manualInput.value = manualProjectDraft
-      const initInvalid =
-        manualProjectTouched &&
-        manualProjectDraft.trim().length > 0 &&
-        !PROJECT_ID_RE.test(manualProjectDraft.trim())
-      manualInput.classList.toggle('og-input-invalid', initInvalid)
-      manualInput.setAttribute('aria-invalid', String(initInvalid))
-      manualInput.setAttribute('aria-describedby', 'og-manual-proj-err')
-      manualInput.addEventListener('input', () => {
-        manualProjectDraft = manualInput.value
-        manualProjectTouched = true
-        const invalid =
-          manualProjectDraft.trim().length > 0 && !PROJECT_ID_RE.test(manualProjectDraft.trim())
-        manualInput.classList.toggle('og-input-invalid', invalid)
-        manualInput.setAttribute('aria-invalid', String(invalid))
-        syncManualState()
-      })
-      manualInput.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') submitManualProject()
-      })
-      syncManualState()
-      projWrap.append(manualInput, manualErrEl)
-    }
-
-    if (cur.projects.length > 0 || effectiveManual) {
-      const modeRow = el('div', 'og-actions-between')
-      if (cur.projects.length > 0) {
-        const toggleManual = el(
-          'button',
-          'og-btn og-btn-ghost og-btn-sm',
-          manualProjectMode ? 'Use project list' : 'Enter project ID manually'
-        )
-        toggleManual.type = 'button'
-        toggleManual.setAttribute('data-focus-id', 'setup-toggle-manual')
-        toggleManual.addEventListener('click', () => {
-          manualProjectMode = !manualProjectMode
-          if (!manualProjectMode && cur.selectedProjectId) manualProjectDraft = cur.selectedProjectId
-          render()
+        projWrap.appendChild(selectHost)
+      } else {
+        if (cur.projects.length === 0 && cur.preflight.state !== 'error') {
+          projWrap.appendChild(
+            el('p', 'og-muted', 'No projects returned for this account. Switch account, refresh, or enter a project ID.')
+          )
+        }
+        const manualInput = document.createElement('input')
+        manualInput.id = 'og-manual-proj'
+        manualInput.type = 'text'
+        manualInput.setAttribute('dir', 'ltr')
+        manualInput.setAttribute('data-focus-id', 'og-manual-proj')
+        manualInput.className = 'og-input'
+        manualInput.placeholder = 'example-gchat-project'
+        manualInput.value = manualProjectDraft
+        const initInvalid =
+          manualProjectTouched &&
+          manualProjectDraft.trim().length > 0 &&
+          !PROJECT_ID_RE.test(manualProjectDraft.trim())
+        manualInput.classList.toggle('og-input-invalid', initInvalid)
+        manualInput.setAttribute('aria-invalid', String(initInvalid))
+        manualInput.setAttribute('aria-describedby', 'og-manual-proj-err')
+        manualInput.addEventListener('input', () => {
+          manualProjectDraft = manualInput.value
+          manualProjectTouched = true
+          const invalid =
+            manualProjectDraft.trim().length > 0 && !PROJECT_ID_RE.test(manualProjectDraft.trim())
+          manualInput.classList.toggle('og-input-invalid', invalid)
+          manualInput.setAttribute('aria-invalid', String(invalid))
+          syncManualState()
         })
-        modeRow.appendChild(toggleManual)
+        manualInput.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') submitManualProject()
+        })
+        syncManualState()
+        projWrap.append(manualInput, manualErrEl)
       }
-      if (effectiveManual) {
-        checkManualBtn.addEventListener('click', submitManualProject)
-        modeRow.appendChild(checkManualBtn)
+
+      if (cur.projects.length > 0 || effectiveManual) {
+        const modeRow = el('div', 'og-actions-between')
+        if (cur.projects.length > 0) {
+          const toggleManual = el(
+            'button',
+            'og-btn og-btn-ghost og-btn-sm',
+            manualProjectMode ? 'Use project list' : 'Enter project ID manually'
+          )
+          toggleManual.type = 'button'
+          toggleManual.setAttribute('data-focus-id', 'setup-toggle-manual')
+          toggleManual.addEventListener('click', () => {
+            manualProjectMode = !manualProjectMode
+            if (!manualProjectMode && cur.selectedProjectId) manualProjectDraft = cur.selectedProjectId
+            render()
+          })
+          modeRow.appendChild(toggleManual)
+        }
+        if (effectiveManual) {
+          checkManualBtn.addEventListener('click', submitManualProject)
+          modeRow.appendChild(checkManualBtn)
+        }
+        if (modeRow.children.length > 0) projWrap.appendChild(modeRow)
       }
-      if (modeRow.children.length > 0) projWrap.appendChild(modeRow)
+      card.appendChild(projWrap)
     }
-    card.appendChild(projWrap)
 
     // Preflight feedback (gated against stale project IDs)
     const draftMatchesChecked =
@@ -3140,107 +3251,90 @@ export function mountPanel(
     const preflightMatches =
       draftMatchesChecked &&
       (!cur.preflight.projectId || cur.preflight.projectId === (cur.selectedProjectId ?? ''))
-    const isCollision = cur.preflight.state === 'collision' && preflightMatches && !showProjectPicker
+    const isCollision =
+      !cliMissing && !needsSignIn && cur.preflight.state === 'collision' && preflightMatches && !showProjectPicker
 
-    if (cur.preflight.state === 'checking') {
-      const row = el('div', 'og-row-main')
-      row.append(el('span', 'og-spinner'), el('span', 'og-muted', 'Checking project…'))
-      card.appendChild(row)
-    } else if (!preflightMatches && cur.selectedProjectId) {
-      card.appendChild(el('p', 'og-muted', 'Check the entered project ID to verify readiness.'))
-    } else if (cur.preflight.state === 'ready' && preflightMatches) {
-      const row = el('div', 'og-row-main')
-      row.append(
-        el('span', 'og-badge og-badge-ok', 'Ready'),
-        el(
-          'span',
-          'og-muted',
-          cur.preflight.keyPolicyBlocked
-            ? 'Org policy blocks keys · using keyless sign-in'
-            : cur.preflight.summary.replace(/^Ready\s*·\s*/i, '')
+    if (!cliMissing && !needsSignIn) {
+      if (cur.preflight.state === 'checking') {
+        const row = el('div', 'og-row-main')
+        row.append(el('span', 'og-spinner'), el('span', 'og-muted', 'Checking project…'))
+        card.appendChild(row)
+      } else if (!preflightMatches && cur.selectedProjectId) {
+        card.appendChild(el('p', 'og-muted', 'Check the entered project ID to verify readiness.'))
+      } else if (cur.preflight.state === 'ready' && preflightMatches) {
+        const row = el('div', 'og-row-main')
+        row.append(
+          el('span', 'og-badge og-badge-ok', 'Ready'),
+          el(
+            'span',
+            'og-muted',
+            cur.preflight.keyPolicyBlocked
+              ? 'Org policy blocks keys · using keyless sign-in'
+              : cur.preflight.summary.replace(/^Ready\s*·\s*/i, '')
+          )
         )
-      )
-      card.appendChild(row)
-    } else if (isCollision && cur.preflight.existingApp) {
-      const colBox = el('div', 'og-modal-callout')
-      const colHead = el('div', 'og-section-head')
-      colHead.append(el('h3', 'og-h3', cur.preflight.summary), el('span', 'og-badge og-badge-warn', 'In use'))
-      colBox.appendChild(colHead)
-      if (cur.preflight.detail) colBox.appendChild(el('p', 'og-muted', cur.preflight.detail))
-      const colAct = el('div', 'og-actions-end')
-      const reuseBtn = el('button', 'og-btn', provBusy ? 'Connecting…' : 'Use existing app')
-      reuseBtn.type = 'button'
-      reuseBtn.setAttribute('data-focus-id', 'setup-reuse-app')
-      reuseBtn.disabled = provBusy || !preflightMatches
-      reuseBtn.addEventListener('click', () => {
-        void request(
-          'provision',
-          () =>
-            frameApi.plugin.request<ConnectorUiSnapshot>('ui.startProvision', {
-              botId: cur.selectedBotId ?? cur.bots[0]?.id ?? '',
-              projectId: cur.selectedProjectId ?? '',
-              authMode: cur.preflight.authMode,
-              useExistingApp: true
-            }),
-          (next) => {
-            applySnap(next)
-            if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
-              setError('setup', next.inlineFeedback.text)
-              announce(next.inlineFeedback.text)
-            } else {
-              announce('Reusing existing Chat app')
-            }
-          },
-          'setup'
+        card.appendChild(row)
+      } else if (isCollision && cur.preflight.existingApp) {
+        const colBox = el('div', 'og-modal-callout')
+        const colHead = el('div', 'og-section-head')
+        colHead.append(el('h3', 'og-h3', cur.preflight.summary), el('span', 'og-badge og-badge-warn', 'In use'))
+        colBox.appendChild(colHead)
+        if (cur.preflight.detail) colBox.appendChild(el('p', 'og-muted', cur.preflight.detail))
+        const colAct = el('div', 'og-actions-end')
+        const reuseBtn = el('button', 'og-btn', provBusy ? 'Connecting…' : 'Use existing app')
+        reuseBtn.type = 'button'
+        reuseBtn.setAttribute('data-focus-id', 'setup-reuse-app')
+        reuseBtn.disabled = provBusy || !preflightMatches
+        reuseBtn.addEventListener('click', () => {
+          void request(
+            'provision',
+            () =>
+              frameApi.plugin.request<ConnectorUiSnapshot>('ui.startProvision', {
+                botId: cur.selectedBotId ?? cur.bots[0]?.id ?? '',
+                projectId: cur.selectedProjectId ?? '',
+                authMode: cur.preflight.authMode,
+                useExistingApp: true
+              }),
+            (next) => {
+              applySnap(next)
+              if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
+                setError('setup', next.inlineFeedback.text)
+                announce(next.inlineFeedback.text)
+              } else {
+                announce('Reusing existing Chat app')
+              }
+            },
+            'setup'
+          )
+        })
+        const altBtn = el('button', 'og-btn og-btn-primary', 'Pick another project')
+        altBtn.type = 'button'
+        altBtn.setAttribute('data-focus-id', 'setup-pick-alt')
+        altBtn.addEventListener('click', () => {
+          showProjectPicker = true
+          render()
+          const target =
+            mainEl.querySelector<HTMLElement>('#og-proj-select') ??
+            mainEl.querySelector<HTMLElement>('#og-manual-proj')
+          target?.focus()
+          announce('Select another Google Cloud project')
+        })
+        colAct.append(reuseBtn, altBtn)
+        colBox.appendChild(colAct)
+        card.appendChild(colBox)
+      } else if (cur.preflight.state === 'missing-iam') {
+        const box = el('div', 'og-modal-callout')
+        box.appendChild(el('p', 'og-err-text', cur.preflight.summary))
+        if (cur.preflight.missingPermissions?.length) {
+          box.appendChild(el('pre', 'og-mono-block', cur.preflight.missingPermissions.join('\n')))
+        }
+        box.appendChild(
+          el('p', 'og-muted', 'Ask a project admin to grant these roles, or choose another project.')
         )
-      })
-      const altBtn = el('button', 'og-btn og-btn-primary', 'Pick another project')
-      altBtn.type = 'button'
-      altBtn.setAttribute('data-focus-id', 'setup-pick-alt')
-      altBtn.addEventListener('click', () => {
-        showProjectPicker = true
-        render()
-        const target =
-          mainEl.querySelector<HTMLElement>('#og-proj-select') ??
-          mainEl.querySelector<HTMLElement>('#og-manual-proj')
-        target?.focus()
-        announce('Select another Google Cloud project')
-      })
-      colAct.append(reuseBtn, altBtn)
-      colBox.appendChild(colAct)
-      card.appendChild(colBox)
-    } else if (cur.preflight.state === 'signed-out') {
-      const box = el('div', 'og-modal-callout')
-      box.appendChild(el('p', 'og-warn-text', cur.preflight.summary))
-      const act = el('div', 'og-actions-end')
-      const btn = el('button', 'og-btn og-btn-primary', signInBusy ? 'Signing in…' : 'Sign in again')
-      btn.type = 'button'
-      btn.disabled = signInBusy
-      btn.addEventListener('click', () => {
-        void request(
-          'signin',
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: 120_000 }),
-          (next) => {
-            applySnap(next)
-          },
-          'setup'
-        )
-      })
-      act.appendChild(btn)
-      box.appendChild(act)
-      card.appendChild(box)
-    } else if (cur.preflight.state === 'missing-iam') {
-      const box = el('div', 'og-modal-callout')
-      box.appendChild(el('p', 'og-err-text', cur.preflight.summary))
-      if (cur.preflight.missingPermissions?.length) {
-        box.appendChild(el('pre', 'og-mono-block', cur.preflight.missingPermissions.join('\n')))
+        card.appendChild(box)
+      } else if (cur.preflight.state === 'error') {
+        card.appendChild(el('p', 'og-err-text', cur.preflight.detail ?? cur.preflight.summary))
       }
-      box.appendChild(
-        el('p', 'og-muted', 'Ask a project admin to grant these roles, or choose another project.')
-      )
-      card.appendChild(box)
-    } else if (cur.preflight.state === 'error') {
-      card.appendChild(el('p', 'og-err-text', cur.preflight.detail ?? cur.preflight.summary))
     }
 
     const setupErr = getSectionError('setup')
@@ -3250,20 +3344,24 @@ export function mountPanel(
 
     if (!isCollision) {
       const canContinue =
+        !cliMissing &&
+        !needsSignIn &&
         Boolean(cur.selectedBotId) &&
         Boolean(cur.selectedProjectId) &&
         preflightMatches &&
         cur.preflight.state === 'ready' &&
         !provBusy
       const reason =
-        !cur.selectedBotId || !cur.selectedProjectId
-          ? 'Pick a bot and project first.'
-          : !preflightMatches
-            ? 'Check the entered project ID first.'
-            : cur.preflight.state === 'collision'
-              ? 'Pick another project or reuse the existing app.'
-              : cur.preflight.state === 'signed-out'
-                ? 'Sign in to Google Cloud first.'
+        cliMissing
+          ? 'Install Google Cloud CLI first.'
+          : needsSignIn
+            ? 'Sign in to Google Cloud first.'
+            : !cur.selectedBotId || !cur.selectedProjectId
+            ? 'Pick a bot and project first.'
+            : !preflightMatches
+              ? 'Check the entered project ID first.'
+              : cur.preflight.state === 'collision'
+                ? 'Pick another project or reuse the existing app.'
                 : cur.preflight.state === 'checking'
                   ? 'Checking project…'
                   : cur.preflight.state === 'missing-iam'

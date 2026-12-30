@@ -63,6 +63,7 @@ export function isReauthErrorText(text: string): boolean {
   const lower = text.toLowerCase()
   return (
     lower.includes('reauthentication required') ||
+    lower.includes('reauthentication failed') ||
     lower.includes('refresherror') ||
     lower.includes('invalid_grant') ||
     lower.includes('cannot prompt for password') ||
