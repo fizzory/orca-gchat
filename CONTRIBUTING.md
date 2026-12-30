@@ -13,7 +13,7 @@ Thank you for helping maintain the Google Chat Bot Connector plugin for Orca. Re
 Never run the development build (`local.gchat-bot-connector`) and an installed build (`fizzory.gchat-bot-connector`) against the same Cloud Pub/Sub subscription at the same time.
 
 1. Record the starting state of **both** copies with `orca plugin list --json`: whether `fizzory.gchat-bot-connector` is `enabled`, `disabled`, or `absent`, and whether `local.gchat-bot-connector` is `running`, `pending`, or `absent`.
-2. If setting up dev mode for the first time, export a credential-free Setup Profile from the running installed plugin's panel (outside this repository) before disabling it. Note that importing a Setup Profile keeps `authMode` and starts paused with **no credentials and no routes** (`sa-key` needs an explicit auth choice because a fresh dev copy has no key in `secrets:own`; `keyless` requires an authorized signed-in `gcloud` account). Verify sign-in readiness before interrupting the live bot.
+2. If setting up dev mode for the first time, export a credential-free Setup Profile from the running installed plugin's panel (outside this repository) before disabling it. Note that importing a Setup Profile keeps `authMode` and starts paused with **no credentials and no routes** (`sa-key` needs an explicit auth choice because a fresh dev copy has no key in `secrets:own`; `keyless` requires an authorized signed-in `gcloud` account with `roles/iam.serviceAccountTokenCreator` and `roles/serviceusage.serviceUsageConsumer`). Verify sign-in readiness before interrupting the live bot.
 3. Get the user's OK before disabling the live bot and agree on cleanup before swapping (including unloading dev if this session loads it or activates a previously `pending` dev folder), then swap (skip `disable` if it started disabled or absent):
    ```sh
    orca plugin disable fizzory.gchat-bot-connector --json
@@ -22,7 +22,7 @@ Never run the development build (`local.gchat-bot-connector`) and an installed b
    orca plugin dev watch . --check --json
    ```
    Saves reload automatically; `orca plugin dev reload .` is only for a missed save or changed commands/shortcuts.
-4. Before pairing, run the passive 5-point Health Check (`orca plugin dev request local.gchat-bot-connector ui.runCheck --json`) and confirm `auth` and `pubsub` both pass. Warn before pairing against a live subscription: pairing starts pulling immediately and acknowledges unrelated messages without delivering them.
+4. Before pairing, run the passive 5-point Health Check (**Check connection** in the panel, or `orca plugin dev request local.gchat-bot-connector ui.runCheck --json`) and confirm `auth` and `pubsub` both pass. Warn before pairing against a live subscription: pairing starts pulling immediately and acknowledges unrelated messages without delivering them.
 5. When finished (or after a cancel, refusal, or error), stop any `dev watch` first, check `orca plugin list --json`, unload dev **only** if this session loaded it, activated a previously `pending` dev folder, or explicitly swapped away from an already-running dev copy (preserving an already-active `running` dev session when no swap occurred), confirm via `orca plugin list --json` that it is gone (or still `pending` if it started `pending` and was never approved), and then re-enable `fizzory.gchat-bot-connector` **only** if this session disabled it. After unloading a dev folder that started `pending`, do not load it again — Orca remembers its approval, so it would start immediately beside the installed plugin:
    ```sh
    orca plugin dev unload . --json   # if loaded, activated from pending, or swapped out by this session
@@ -43,8 +43,8 @@ orca plugin test . --json
 orca plugin check . --json
 ```
 
-- **Unit tests**: add tests beside the modified module (`*.test.ts` / `*.test.tsx`). Tests run via `orca plugin test . --json`.
-- **UI scenarios**: deterministic panel states live in `src/scenarios.ts` and are registered in `src/panel.check.ts`. Add or update scenarios when changing panel layout or states.
+- **Unit tests**: add tests beside the modified module (`*.test.ts`). Tests run via `orca plugin test . --json`.
+- **UI scenarios**: deterministic panel states live in `src/scenarios.ts`, are loaded via `ui.loadScenario`, and are covered by `src/panel.test.ts` and `src/panel-view.test.ts`. Add or update scenarios when changing panel layout or states.
 - **Visual check**: capture a panel screenshot against a scenario without touching live data:
   ```sh
   orca plugin shot . --scenario connected --theme dark --json
