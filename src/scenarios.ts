@@ -119,7 +119,7 @@ function makeConnection(
     topic: 'projects/example-gchat-project/topics/orca-gchat-spike',
     subscription: 'projects/example-gchat-project/subscriptions/orca-gchat-spike-sub',
     authMode: 'sa-key',
-    hostMachineLabel: 'this Mac',
+    hostMachineLabel: 'this device',
     desiredState: 'running',
     lastPullAt: BASE_NOW - 12_000,
     lastEventAt: BASE_NOW - 95_000,
@@ -190,7 +190,7 @@ const SAMPLE_THREADS: ThreadSummary[] = [
 
 const HEALTH_ALL_PASS: HealthCheckItem[] = [
   { id: 'orca', label: 'Orca CLI & bots', status: 'pass', detail: 'Local and paired hosts reachable.' },
-  { id: 'auth', label: 'Google credentials', status: 'pass', detail: 'Keychain credential valid.' },
+  { id: 'auth', label: 'Google credentials', status: 'pass', detail: 'Stored credential valid.' },
   { id: 'pubsub', label: 'Event stream permission', status: 'pass', detail: 'Subscription consume granted.' },
   { id: 'loop', label: 'Listener loop', status: 'pass', detail: 'Healthy pull 12s ago.' },
   { id: 'membership', label: 'Chat membership', status: 'pass', detail: '2 paired conversations verified.' }
@@ -228,7 +228,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
       keyPolicyBlocked: false,
       billingEnabled: true,
       existingApp: null,
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: null,
     pairing: null,
@@ -289,7 +289,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: {
       jobId: 'job-prov-01',
@@ -299,7 +299,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
         { id: 'apis', label: 'Enable Google APIs', status: 'done' },
         { id: 'pubsub', label: 'Create Pub/Sub stream', status: 'running' },
         { id: 'chat-app', label: 'Configure Chat app', status: 'pending' },
-        { id: 'auth', label: 'Save Keychain credential', status: 'pending' }
+        { id: 'auth', label: 'Save service account credential', status: 'pending' }
       ],
       propagationHint: 'Waiting for Google permissions (~1 min) · Setup continues in the background'
     },
@@ -326,7 +326,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: {
       jobId: 'job-prov-01',
@@ -336,7 +336,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
         { id: 'apis', label: 'Enable Google APIs', status: 'done' },
         { id: 'pubsub', label: 'Create Pub/Sub stream', status: 'done' },
         { id: 'chat-app', label: 'Configure Chat app', status: 'done' },
-        { id: 'auth', label: 'Save Keychain credential', status: 'done' }
+        { id: 'auth', label: 'Save service account credential', status: 'done' }
       ]
     },
     pairing: {
@@ -371,7 +371,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: {
       jobId: 'job-prov-01',
@@ -381,7 +381,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
         { id: 'apis', label: 'Enable Google APIs', status: 'done' },
         { id: 'pubsub', label: 'Create Pub/Sub stream', status: 'done' },
         { id: 'chat-app', label: 'Configure Chat app', status: 'done' },
-        { id: 'auth', label: 'Save Keychain credential', status: 'done' }
+        { id: 'auth', label: 'Save service account credential', status: 'done' }
       ]
     },
     pairing: {
@@ -424,7 +424,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: null,
     pairing: null,
@@ -454,7 +454,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: null,
     pairing: null,
@@ -484,7 +484,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: null,
     pairing: null,
@@ -523,7 +523,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     preflight: {
       state: 'ready',
       authMode: 'sa-key',
-      summary: 'Ready · Keychain auth · No existing Chat app'
+      summary: 'Ready · Secure credential store · No existing Chat app'
     },
     provisionJob: null,
     pairing: null,

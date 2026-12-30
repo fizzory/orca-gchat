@@ -239,10 +239,15 @@ export function formatCountdown(expiresAt: number, nowMs: number): string {
 }
 
 export function hasConnectionAttention(snap: ConnectorUiSnapshot): 'error' | 'warn' | null {
-  if (snap.status === 'error' || snap.health?.items.some((i) => i.status === 'fail')) {
+  if (
+    snap.status === 'error' ||
+    snap.connection?.credentialMissing ||
+    snap.health?.items.some((i) => i.status === 'fail')
+  ) {
     return 'error'
   }
   if (
+    snap.connection?.consolePending ||
     snap.health?.items.some((i) => i.status === 'warn') ||
     snap.importState?.source === 'himmes'
   ) {
@@ -253,6 +258,10 @@ export function hasConnectionAttention(snap: ConnectorUiSnapshot): 'error' | 'wa
 
 export function isHimmesListenerLocked(snap: ConnectorUiSnapshot): boolean {
   return snap.importState?.source === 'himmes' && snap.status === 'paused'
+}
+
+export function isConsolePendingLocked(snap: ConnectorUiSnapshot): boolean {
+  return Boolean(snap.connection?.consolePending)
 }
 
 export function formatBotCounts(routeCount: number, threadCount: number): string {

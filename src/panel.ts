@@ -11,6 +11,7 @@ import {
   formatRelativeTime,
   getBotMetaStatus,
   hasConnectionAttention,
+  isConsolePendingLocked,
   isHimmesListenerLocked,
   resolveFocusedBotId,
   shouldCollapseHowToAsk,
@@ -23,6 +24,7 @@ import type {
   ConnectorUiSnapshot,
   HealthCheckItem,
   ListenerStatus,
+  ProvisionJobState,
   RouteRecord,
   RuntimeProbeResult
 } from './protocol'
@@ -31,6 +33,12 @@ const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/
 const UNDO_GRACE_MS = 4000
 const COPY_FEEDBACK_MS = 1500
 const SEARCH_ANNOUNCE_MS = 250
+const SIGNIN_TIMEOUT_MS = 310_000
+const PROJECT_PREFLIGHT_TIMEOUT_MS = 60_000
+const PROVISION_START_TIMEOUT_MS = 60_000
+const SESSION_EXPIRED_RE = /reauth|expired|sign in again|invalid_grant|invalid_rapt|unauthenticated/i
+const WORKSPACE_FALLBACK_NOTE =
+  'Google Chat apps require a Google Workspace Business or Enterprise account (consumer Gmail accounts are not eligible).'
 const SAFE_DATA_URI_RE = /^data:image\/(png|svg\+xml);base64,[A-Za-z0-9+/=]+$/
 const SAFE_HEX_RE = /^#[0-9a-fA-F]{6}$/
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -83,12 +91,82 @@ type ErrorSection =
   | 'people'
   | 'dialog'
   | 'host'
+  | 'listener'
+  | 'credential'
+  | 'console'
   | 'setup'
   | 'import'
   | 'pairing'
   | 'probe'
   | 'export'
   | 'disconnect'
+
+type HealthFixAction = NonNullable<HealthCheckItem['fixAction']>
+
+function healthFixBusyKey(action: HealthFixAction): string {
+  switch (action) {
+    case 'signin':
+      return 'signin'
+    case 'retry-host':
+      return 'retry-host'
+    case 'replace-key':
+      return 'replace-key'
+    case 'restart-listener':
+      return 'restart-listener'
+    case 'switch-keyless':
+      return 'switch-keyless'
+    case 'check-membership':
+      return 'check-membership'
+    case 'run-probe':
+      return 'probe'
+  }
+}
+
+function healthFixBusyLabel(action: HealthFixAction): string {
+  switch (action) {
+    case 'signin':
+      return 'Signing in…'
+    case 'retry-host':
+      return 'Retrying…'
+    case 'replace-key':
+      return 'Replacing key…'
+    case 'restart-listener':
+      return 'Restarting listener…'
+    case 'switch-keyless':
+      return 'Switching…'
+    case 'check-membership':
+      return 'Checking…'
+    case 'run-probe':
+      return 'Probing…'
+  }
+}
+
+function healthFixDefaultLabel(action: HealthFixAction): string {
+  switch (action) {
+    case 'signin':
+      return 'Sign in again'
+    case 'retry-host':
+      return 'Retry host'
+    case 'replace-key':
+      return 'Replace key'
+    case 'restart-listener':
+      return 'Restart listener'
+    case 'switch-keyless':
+      return 'Switch to keyless'
+    case 'check-membership':
+      return 'Check membership'
+    case 'run-probe':
+      return 'Run probe'
+  }
+}
+
+function credentialStoreName(cur: ConnectorUiSnapshot | null): string {
+  return cur?.platform === 'darwin' ? 'Keychain' : 'secure credential store'
+}
+
+function isSessionExpiredProvision(cur: ConnectorUiSnapshot, job: ProvisionJobState): boolean {
+  return cur.preflight.state === 'signed-out' || (Boolean(job.error) && SESSION_EXPIRED_RE.test(job.error))
+}
 
 type PendingRouteUndo = {
   route: RouteRecord
@@ -484,6 +562,10 @@ export function mountPanel(
   let dropdownOpen = Boolean(options.initialDropdownOpen)
   let settingsOpen = false
   let confirmDisconnect = false
+  let revokeKeyOnDisconnect = false
+  let accountChooserOpen = false
+  let credKeyFilePath = ''
+  let activeCredMode: 'create-key' | 'key-file' | 'keyless' | null = null
   let probeOpen = false
   let importFoldOpen = false
   let troubleshootOpen = false
@@ -1099,8 +1181,267 @@ export function mountPanel(
     return box
   }
 
-  const handleHealthFix = (item: HealthCheckItem): void => {
+  const isSignInInFlight = (cur: ConnectorUiSnapshot | null): boolean =>
+    isBusy('signin') || cur?.loginJob?.status === 'running'
+
+  const renderLoginBanner = (
+    cur: ConnectorUiSnapshot,
+    errSection: ErrorSection,
+    announceTarget: 'auto' | 'root' | 'dialog' = 'auto'
+  ): HTMLElement | null => {
+    if (isSignInInFlight(cur)) {
+      const box = el('div', 'og-modal-callout')
+      box.setAttribute('data-login-banner', 'true')
+      const row = el('div', 'og-actions-between')
+      const left = el('div', 'og-row-main')
+      left.append(el('span', 'og-spinner'), el('span', 'og-body', 'Signing in in your browser…'))
+      const cancelBtn = el(
+        'button',
+        'og-btn og-btn-ghost og-btn-sm',
+        isBusy('cancel-signin') ? 'Cancelling…' : 'Cancel'
+      )
+      cancelBtn.type = 'button'
+      cancelBtn.setAttribute('data-focus-id', 'cancel-signin-btn')
+      cancelBtn.setAttribute('data-cancel-signin', 'true')
+      cancelBtn.disabled = isBusy('cancel-signin')
+      cancelBtn.addEventListener('click', () => {
+        void request(
+          'cancel-signin',
+          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.cancelSignIn'),
+          (next) => {
+            applySnap(next)
+            announce('Sign-in cancelled', announceTarget)
+          },
+          errSection
+        )
+      })
+      row.append(left, cancelBtn)
+      box.appendChild(row)
+      return box
+    }
+    if (cur.loginJob?.status === 'failed' && cur.loginJob.error) {
+      const errEl = el('p', 'og-err-text', cur.loginJob.error)
+      errEl.setAttribute('data-login-error', 'true')
+      errEl.setAttribute('role', 'alert')
+      return errEl
+    }
+    return null
+  }
+
+  const renderConsolePendingCard = (
+    cur: ConnectorUiSnapshot,
+    surface: 'workspace' | 'dialog'
+  ): HTMLElement | null => {
+    const conn = cur.connection
+    if (!conn?.consolePending) return null
+    const announceTarget = surface === 'dialog' ? 'dialog' : 'root'
+    const box = el('div', surface === 'dialog' ? 'og-modal-callout' : 'og-card og-stack-sm')
+    box.setAttribute('data-console-pending', 'true')
+    const head = el('div', 'og-section-head')
+    head.append(
+      el('h2', 'og-h3', 'Finish Google Cloud Console setup'),
+      el('span', 'og-badge og-badge-warn', 'Action needed')
+    )
+    box.append(
+      head,
+      el(
+        'p',
+        'og-muted',
+        'Complete these values in Google Cloud Console, then verify setup before turning the listener Live.'
+      )
+    )
+    if (conn.consoleItems?.length) {
+      for (const ci of conn.consoleItems) {
+        const valBlock = el('pre', 'og-mono-block', ci.value)
+        valBlock.setAttribute('dir', 'ltr')
+        box.append(el('span', 'og-field-label', ci.label), valBlock)
+        if (ci.hint) box.appendChild(el('span', 'og-muted', ci.hint))
+      }
+    }
+    const consoleErr = getSectionError('console')
+    if (consoleErr) {
+      const errNode = el('p', 'og-err-text', consoleErr)
+      errNode.setAttribute('role', 'alert')
+      box.appendChild(errNode)
+    }
+    const extFb = renderExternalFallback()
+    if (extFb) box.appendChild(extFb)
+    const actions = el('div', 'og-actions-end')
+    if (conn.consoleUrl) {
+      const openBtn = el('button', 'og-btn')
+      openBtn.type = 'button'
+      openBtn.setAttribute('data-focus-id', `${surface}-open-console`)
+      openBtn.append(el('span', '', 'Open Console'), rtlIcon('external'))
+      openBtn.addEventListener('click', () => void openExternalSafe(conn.consoleUrl!, 'console'))
+      actions.appendChild(openBtn)
+    }
+    const verifyBtn = el(
+      'button',
+      'og-btn og-btn-primary',
+      isBusy('verify-console') ? 'Verifying…' : 'Verify setup'
+    )
+    verifyBtn.type = 'button'
+    verifyBtn.setAttribute('data-focus-id', `${surface}-verify-console`)
+    verifyBtn.disabled = isBusy('verify-console')
+    verifyBtn.addEventListener('click', () => {
+      void request(
+        'verify-console',
+        () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.verifyConsoleSetup'),
+        (next) => {
+          applySnap(next)
+          if (next.inlineFeedback?.tone === 'warning' || next.inlineFeedback?.tone === 'danger') {
+            setError('console', next.inlineFeedback.text)
+            announce(next.inlineFeedback.text, announceTarget)
+          } else {
+            clearErrorFor('console')
+            announce(
+              next.connection?.consolePending ? 'Console setup still pending' : 'Console setup verified',
+              announceTarget
+            )
+          }
+        },
+        'console'
+      )
+    })
+    actions.appendChild(verifyBtn)
+    box.appendChild(actions)
+    return box
+  }
+
+  const renderCredentialRecoveryCard = (
+    cur: ConnectorUiSnapshot,
+    surface: 'workspace' | 'dialog' | 'pairing'
+  ): HTMLElement | null => {
+    if (!cur.connection?.credentialMissing) return null
+    const announceTarget = surface === 'dialog' ? 'dialog' : 'root'
+    const credBusy = isBusy('supply-cred')
+    const box = el('div', surface === 'dialog' ? 'og-modal-callout' : 'og-card og-stack-sm')
+    box.setAttribute('data-credential-recovery', 'true')
+    const head = el('div', 'og-section-head')
+    head.append(
+      el('h2', 'og-h3', 'Credential required'),
+      el('span', 'og-badge og-badge-err', 'Missing')
+    )
+    box.append(
+      head,
+      el(
+        'p',
+        'og-muted',
+        `No local credential is saved in the ${credentialStoreName(cur)} for this connection. Supply a key or switch to keyless sign-in.`
+      )
+    )
+
+    const runSupply = (mode: 'create-key' | 'key-file' | 'keyless', keyFilePath?: string) => {
+      if (isBusy('supply-cred')) return
+      activeCredMode = mode
+      void request(
+        'supply-cred',
+        () =>
+          frameApi.plugin.request<ConnectorUiSnapshot>(
+            'ui.supplyCredential',
+            keyFilePath ? { mode, keyFilePath } : { mode }
+          ),
+        (next) => {
+          activeCredMode = null
+          applySnap(next)
+          if (next.inlineFeedback?.tone === 'warning' || next.inlineFeedback?.tone === 'danger') {
+            setError('credential', next.inlineFeedback.text)
+            announce(next.inlineFeedback.text, announceTarget)
+          } else {
+            clearErrorFor('credential')
+            if (mode === 'key-file') credKeyFilePath = ''
+            announce(next.inlineFeedback?.text || 'Credential updated', announceTarget)
+          }
+        },
+        'credential'
+      ).finally(() => {
+        activeCredMode = null
+      })
+    }
+
+    const primaryActions = el('div', 'og-actions-end')
+    const keylessBtn = el(
+      'button',
+      'og-btn',
+      credBusy && activeCredMode === 'keyless' ? 'Switching…' : 'Use keyless'
+    )
+    keylessBtn.type = 'button'
+    keylessBtn.setAttribute('data-focus-id', `${surface}-cred-keyless`)
+    keylessBtn.setAttribute('data-cred-action', 'keyless')
+    keylessBtn.disabled = credBusy
+    keylessBtn.addEventListener('click', () => runSupply('keyless'))
+
+    const createKeyBtn = el(
+      'button',
+      'og-btn og-btn-primary',
+      credBusy && activeCredMode === 'create-key' ? 'Creating key…' : 'Create key'
+    )
+    createKeyBtn.type = 'button'
+    createKeyBtn.setAttribute('data-focus-id', `${surface}-cred-create-key`)
+    createKeyBtn.setAttribute('data-cred-action', 'create-key')
+    createKeyBtn.disabled = credBusy
+    createKeyBtn.addEventListener('click', () => runSupply('create-key'))
+    primaryActions.append(keylessBtn, createKeyBtn)
+    box.appendChild(primaryActions)
+
+    const fileGroup = el('div', 'og-stack-sm')
+    const fileInputId = `og-cred-keyfile-${surface}`
+    const fileLbl = el('label', 'og-field-label', 'Service account key file path')
+    fileLbl.htmlFor = fileInputId
+    const fileInput = document.createElement('input')
+    fileInput.id = fileInputId
+    fileInput.type = 'text'
+    fileInput.setAttribute('dir', 'ltr')
+    fileInput.setAttribute('data-focus-id', `${surface}-cred-keyfile-input`)
+    fileInput.setAttribute('data-cred-keyfile-input', 'true')
+    fileInput.className = 'og-input'
+    fileInput.placeholder = '/path/to/service-account-key.json'
+    fileInput.value = credKeyFilePath
+    const fileSubmitBtn = el(
+      'button',
+      'og-btn',
+      credBusy && activeCredMode === 'key-file' ? 'Saving…' : 'Choose key file'
+    )
+    fileSubmitBtn.type = 'button'
+    fileSubmitBtn.setAttribute('data-focus-id', `${surface}-cred-keyfile-submit`)
+    fileSubmitBtn.setAttribute('data-cred-action', 'key-file')
+    fileSubmitBtn.disabled = !credKeyFilePath.trim() || credBusy
+
+    const submitKeyFile = () => {
+      const trimmed = credKeyFilePath.trim()
+      if (!trimmed || isBusy('supply-cred')) return
+      runSupply('key-file', trimmed)
+    }
+    fileInput.addEventListener('input', () => {
+      credKeyFilePath = fileInput.value
+      clearErrorFor('credential')
+      fileSubmitBtn.disabled = !credKeyFilePath.trim() || isBusy('supply-cred')
+    })
+    fileInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submitKeyFile()
+    })
+    fileSubmitBtn.addEventListener('click', submitKeyFile)
+
+    const fileAct = el('div', 'og-actions-end')
+    fileAct.appendChild(fileSubmitBtn)
+    fileGroup.append(fileLbl, fileInput, fileAct)
+    box.appendChild(fileGroup)
+
+    const credErr = getSectionError('credential')
+    if (credErr) {
+      const errNode = el('p', 'og-err-text', credErr)
+      errNode.setAttribute('role', 'alert')
+      box.appendChild(errNode)
+    }
+    return box
+  }
+
+  const runHealthFix = (
+    item: HealthCheckItem,
+    announceTarget: 'auto' | 'root' | 'dialog' = 'auto'
+  ): void => {
     if (!item.fixAction) return
+    const target = announceTarget === 'auto' ? (settingsOpen ? 'dialog' : 'root') : announceTarget
     if (item.fixAction === 'run-probe') {
       probeOpen = true
       void request(
@@ -1108,30 +1449,28 @@ export function mountPanel(
         () => frameApi.plugin.request<RuntimeProbeResult>('probe.runtime', { runCli: true }),
         (probe) => {
           if (snap) applySnap({ ...snap, lastProbe: probe })
-          announce('Runtime probe complete', 'dialog')
+          announce('Runtime probe complete', target)
         },
         'probe'
       )
       return
     }
-    const busyKey =
-      item.fixAction === 'retry-host'
-        ? 'retry-host'
-        : item.fixAction === 'signin'
-          ? 'signin'
-          : 'check'
-    const errSec: ErrorSection =
-      item.fixAction === 'retry-host' ? 'host' : 'dialog'
+    if (item.fixAction === 'signin' && isSignInInFlight(snap)) return
+    const busyKey = healthFixBusyKey(item.fixAction)
+    const errSec: ErrorSection = item.fixAction === 'retry-host' ? 'host' : 'dialog'
+    const reqOpts = item.fixAction === 'signin' ? { timeoutMs: SIGNIN_TIMEOUT_MS } : undefined
     void request(
       busyKey,
-      () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.healthFix', { action: item.fixAction! }),
+      () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.healthFix', { action: item.fixAction! }, reqOpts),
       (next) => {
         applySnap(next)
         checkStatusText = null
         if (next.inlineFeedback && (next.inlineFeedback.tone === 'warning' || next.inlineFeedback.tone === 'danger')) {
-          announce(next.inlineFeedback.text, 'dialog')
+          setError(errSec, next.inlineFeedback.text)
+          announce(next.inlineFeedback.text, target)
         } else {
-          announce(next.health?.allPassed ? 'All checks passed' : 'Health check updated', 'dialog')
+          clearErrorFor(errSec)
+          announce(next.health?.allPassed ? 'All checks passed' : 'Health check updated', target)
         }
       },
       errSec
@@ -1250,30 +1589,44 @@ export function mountPanel(
       sec.appendChild(kv)
     }
 
-    const needsSignInForCoexist = imp.himmesStrategy === 'coexist' && !cur.gcloudSignedInAccount
-    if (needsSignInForCoexist) {
+    const needsSignInForHimmes = !cur.gcloudSignedInAccount || cur.preflight.state === 'signed-out'
+    const signInBusy = isSignInInFlight(cur)
+    if (needsSignInForHimmes) {
       const signInBox = el('div', 'og-modal-callout')
       signInBox.appendChild(
-        el('p', 'og-warn-text', 'Sign in to Google Cloud to create the coexistence subscription.')
+        el(
+          'p',
+          'og-warn-text',
+          cur.gcloudSignedInAccount
+            ? 'Google Cloud session expired. Sign in again to continue.'
+            : 'Sign in to Google Cloud to create the coexistence subscription.'
+        )
       )
       const siAct = el('div', 'og-actions-end')
       const siBtn = el('button', 'og-btn og-btn-primary')
       siBtn.type = 'button'
       siBtn.setAttribute('data-focus-id', 'himmes-signin-btn')
-      siBtn.disabled = isBusy('signin')
+      siBtn.disabled = signInBusy
       siBtn.append(
-        el('span', '', isBusy('signin') ? 'Signing in…' : 'Sign in to Google Cloud'),
+        el(
+          'span',
+          '',
+          signInBusy ? 'Signing in…' : cur.gcloudSignedInAccount ? 'Sign in again' : 'Sign in with Google'
+        ),
         rtlIcon('external')
       )
       siBtn.addEventListener('click', () => {
+        if (isSignInInFlight(snap)) return
         void request(
           'signin',
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: 120_000 }),
+          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: SIGNIN_TIMEOUT_MS }),
           (next) => {
             applySnap(next)
             if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
+              setError('dialog', next.inlineFeedback.text)
               announce(next.inlineFeedback.text, 'dialog')
             } else if (next.gcloudSignedInAccount) {
+              clearErrorFor('dialog')
               announce(`Signed in as ${next.gcloudSignedInAccount}`, 'dialog')
             }
           },
@@ -1285,10 +1638,15 @@ export function mountPanel(
       sec.appendChild(signInBox)
     }
 
+    const himmesLoginBanner = renderLoginBanner(cur, 'dialog', 'dialog')
+    if (himmesLoginBanner) sec.appendChild(himmesLoginBanner)
+
+    const blocksResumeForSignIn =
+      needsSignInForHimmes && (imp.himmesStrategy === 'coexist' || cur.connection?.authMode === 'keyless')
     const canResume =
-      (imp.himmesStrategy === 'coexist' && !needsSignInForCoexist) ||
-      (imp.himmesStrategy === 'takeover' && imp.takeoverConfirmed)
-    if (!canResume && imp.himmesStrategy === 'takeover') {
+      (imp.himmesStrategy === 'coexist' && !blocksResumeForSignIn) ||
+      (imp.himmesStrategy === 'takeover' && imp.takeoverConfirmed && !blocksResumeForSignIn)
+    if (!canResume && imp.himmesStrategy === 'takeover' && !imp.takeoverConfirmed) {
       sec.appendChild(el('p', 'og-muted', 'Confirm himmes is stopped first'))
     }
     const dlgErr = getSectionError('dialog')
@@ -1313,7 +1671,7 @@ export function mountPanel(
     )
     resumeBtn.type = 'button'
     resumeBtn.setAttribute('data-focus-id', 'himmes-resume')
-    resumeBtn.disabled = !canResume || isBusy('toggle') || isBusy('himmes') || isBusy('signin')
+    resumeBtn.disabled = !canResume || isBusy('toggle') || isBusy('himmes') || signInBusy
     resumeBtn.addEventListener('click', () => {
       void request(
         'toggle',
@@ -1323,6 +1681,9 @@ export function mountPanel(
           if (!isHimmesListenerLocked(next) && next.status !== 'paused' && isLiveListenerOn(next)) {
             closeConnectionDialog(false, 'Listener active')
           } else if (next.inlineFeedback) {
+            if (next.inlineFeedback.tone === 'warning' || next.inlineFeedback.tone === 'danger') {
+              setError('dialog', next.inlineFeedback.text)
+            }
             announce(next.inlineFeedback.text, 'dialog')
           }
         },
@@ -1380,25 +1741,47 @@ export function mountPanel(
         const fixBtn = el('button', 'og-btn og-btn-primary')
         fixBtn.type = 'button'
         fixBtn.setAttribute('data-focus-id', 'dialog-auth-fix')
-        const fixBusy = authFail.fixAction === 'signin' ? isBusy('signin') : isBusy('check')
+        const fixBusy =
+          authFail.fixAction === 'signin'
+            ? isSignInInFlight(cur)
+            : isBusy(healthFixBusyKey(authFail.fixAction))
         fixBtn.disabled = fixBusy
         fixBtn.append(
-          el('span', '', fixBusy ? 'Signing in…' : authFail.fixLabel ?? 'Sign in again')
+          el(
+            'span',
+            '',
+            fixBusy
+              ? healthFixBusyLabel(authFail.fixAction)
+              : authFail.fixLabel ?? healthFixDefaultLabel(authFail.fixAction)
+          )
         )
         if (authFail.fixAction === 'signin') fixBtn.appendChild(rtlIcon('external'))
-        fixBtn.addEventListener('click', () => handleHealthFix(authFail))
+        fixBtn.addEventListener('click', () => runHealthFix(authFail, 'dialog'))
         actions.appendChild(fixBtn)
         callout.appendChild(actions)
       }
       dialogBody.appendChild(callout)
     }
 
+    const dlgLoginBanner = renderLoginBanner(cur, 'dialog', 'dialog')
+    if (dlgLoginBanner) dialogBody.appendChild(dlgLoginBanner)
+
+    const dlgConsolePending = renderConsolePendingCard(cur, 'dialog')
+    if (dlgConsolePending) dialogBody.appendChild(dlgConsolePending)
+
+    const dlgCredRecovery = renderCredentialRecoveryCard(cur, 'dialog')
+    if (dlgCredRecovery) dialogBody.appendChild(dlgCredRecovery)
+
     // App & host
     const appSec = el('div', 'og-dialog-section')
     const appHead = el('div', 'og-section-head')
     appHead.append(
       el('h2', 'og-eyebrow', 'App & host'),
-      el('span', 'og-badge', conn.authMode === 'keyless' ? 'Keyless sign-in' : 'Saved in Keychain')
+      el(
+        'span',
+        'og-badge',
+        conn.authMode === 'keyless' ? 'Keyless sign-in' : `Saved in ${credentialStoreName(cur)}`
+      )
     )
     appSec.appendChild(appHead)
     const addKv = (parent: HTMLElement, k: string, v: string, mono = false) => {
@@ -1529,17 +1912,23 @@ export function mountPanel(
         healthSec.appendChild(kv)
         if (item.status !== 'pass' && !(authFail && item.id === 'auth')) {
           healthSec.appendChild(el('p', 'og-muted', item.detail))
-          if (item.fixLabel && item.fixAction) {
+          if (item.fixAction) {
             const act = el('div', 'og-actions-end')
-            const fBtn = el('button', 'og-btn og-btn-sm', item.fixLabel)
+            const fixBusy =
+              item.fixAction === 'signin'
+                ? isSignInInFlight(cur)
+                : isBusy(healthFixBusyKey(item.fixAction))
+            const fBtn = el(
+              'button',
+              'og-btn og-btn-sm',
+              fixBusy
+                ? healthFixBusyLabel(item.fixAction)
+                : item.fixLabel ?? healthFixDefaultLabel(item.fixAction)
+            )
             fBtn.type = 'button'
             fBtn.setAttribute('data-focus-id', `dialog-fix-${item.id}`)
-            fBtn.disabled =
-              (item.fixAction === 'retry-host' && isBusy('retry-host')) ||
-              (item.fixAction === 'signin' && isBusy('signin')) ||
-              (item.fixAction === 'run-probe' && isBusy('probe')) ||
-              (item.fixAction !== 'retry-host' && item.fixAction !== 'signin' && item.fixAction !== 'run-probe' && isBusy('check'))
-            fBtn.addEventListener('click', () => handleHealthFix(item))
+            fBtn.disabled = fixBusy
+            fBtn.addEventListener('click', () => runHealthFix(item, 'dialog'))
             act.appendChild(fBtn)
             healthSec.appendChild(act)
           }
@@ -1565,7 +1954,11 @@ export function mountPanel(
     probeSum.append(el('span', '', 'Runtime probe'), chevWrap)
     const probeBody = el('div', 'og-fold-body')
     probeBody.appendChild(
-      el('p', '', 'Checks Node APIs, Keychain status, Orca CLI, gcloud CLI, and bot discovery on click.')
+      el(
+        'p',
+        '',
+        `Checks Node APIs, ${credentialStoreName(cur)} status, Orca CLI, gcloud CLI, and bot discovery on click.`
+      )
     )
     if (cur.lastProbe) probeBody.appendChild(renderProbeSummary(cur.lastProbe))
     const probeErr = getSectionError('probe')
@@ -1622,6 +2015,13 @@ export function mountPanel(
     })
     exportRow.append(el('span', 'og-muted', 'Shareable without credentials'), exportBtn)
     exportSec.appendChild(exportRow)
+    const oneListenerWarn = el(
+      'p',
+      'og-warn-text',
+      'Only one host can pull from a subscription at a time — do not run two hosts on the same subscription.'
+    )
+    oneListenerWarn.setAttribute('data-export-warning', 'true')
+    exportSec.appendChild(oneListenerWarn)
     const expErr = getSectionError('export')
     if (expErr) exportSec.appendChild(el('p', 'og-err-text', expErr))
     if (exportedProfileJson) {
@@ -1644,6 +2044,7 @@ export function mountPanel(
       discBtn.setAttribute('data-disconnect-trigger', 'true')
       discBtn.addEventListener('click', () => {
         confirmDisconnect = true
+        revokeKeyOnDisconnect = false
         renderDialog()
         dialogBody.querySelector<HTMLButtonElement>('[data-disconnect-cancel]')?.focus()
       })
@@ -1661,9 +2062,15 @@ export function mountPanel(
       const desc = el(
         'p',
         'og-muted',
-        `Removes ${count} paired ${count === 1 ? 'conversation' : 'conversations'}, thread links, and local Keychain credentials. Cannot be undone. Google Cloud resources remain intact.`
+        `Removes ${count} paired ${count === 1 ? 'conversation' : 'conversations'}, thread links, and local ${credentialStoreName(cur)} credentials. Cannot be undone.`
       )
       desc.id = 'og-disc-desc'
+      const remainingNote = el(
+        'p',
+        'og-muted',
+        `Google Cloud resources in ${conn.projectId} (Pub/Sub topic, subscription, service account, IAM bindings, and Chat app) remain until removed in Google Cloud.`
+      )
+      remainingNote.setAttribute('data-disconnect-gcp-note', 'true')
       const discErr = getSectionError('disconnect')
       const btns = el('div', 'og-actions-end')
       const cancelBtn = el('button', 'og-btn og-btn-ghost', 'Cancel')
@@ -1674,6 +2081,7 @@ export function mountPanel(
       cancelBtn.disabled = isBusy('disconnect')
       cancelBtn.addEventListener('click', () => {
         confirmDisconnect = false
+        revokeKeyOnDisconnect = false
         renderDialog()
         dialogBody.querySelector<HTMLButtonElement>('[data-disconnect-trigger]')?.focus()
       })
@@ -1686,13 +2094,15 @@ export function mountPanel(
       confirmBtn.setAttribute('data-focus-id', 'dialog-disconnect-confirm')
       confirmBtn.disabled = isBusy('disconnect')
       confirmBtn.addEventListener('click', () => {
+        const disconnectInput = conn.keyOwnedByPlugin ? { revokeKey: revokeKeyOnDisconnect } : undefined
         void request(
           'disconnect',
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.disconnect'),
+          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.disconnect', disconnectInput),
           (next) => {
             applySnap(next)
             focusedBotId = null
             confirmDisconnect = false
+            revokeKeyOnDisconnect = false
             exportedProfileJson = null
             closeConnectionDialog(true, `Disconnected ${conn.appDisplayName}`)
           },
@@ -1701,6 +2111,29 @@ export function mountPanel(
       })
       btns.append(cancelBtn, confirmBtn)
       confirmBox.append(dt, desc)
+      if (conn.keyId) {
+        const keyRow = el('div', 'og-kv')
+        const keyVal = el('span', 'og-mono', conn.keyId)
+        keyVal.setAttribute('dir', 'ltr')
+        keyVal.setAttribute('data-disconnect-key-id', 'true')
+        keyRow.append(el('span', 'og-muted', 'Service account key ID'), keyVal)
+        confirmBox.appendChild(keyRow)
+      }
+      if (conn.keyOwnedByPlugin) {
+        const revokeLbl = el('label', 'og-check-label')
+        const revokeCb = document.createElement('input')
+        revokeCb.type = 'checkbox'
+        revokeCb.checked = revokeKeyOnDisconnect
+        revokeCb.disabled = isBusy('disconnect')
+        revokeCb.setAttribute('data-focus-id', 'dialog-disconnect-revoke-cb')
+        revokeCb.setAttribute('data-disconnect-revoke-cb', 'true')
+        revokeCb.addEventListener('change', () => {
+          revokeKeyOnDisconnect = revokeCb.checked
+        })
+        revokeLbl.append(revokeCb, el('span', '', 'Also revoke plugin-created key in Google Cloud'))
+        confirmBox.appendChild(revokeLbl)
+      }
+      confirmBox.appendChild(remainingNote)
       if (discErr) confirmBox.appendChild(el('p', 'og-err-text', discErr))
       confirmBox.appendChild(btns)
       discSec.appendChild(confirmBox)
@@ -1779,6 +2212,7 @@ export function mountPanel(
       const actions = el('div', 'og-header-actions')
       const attn = hasConnectionAttention(cur)
       const himmesLocked = isHimmesListenerLocked(cur)
+      const consoleLocked = isConsolePendingLocked(cur)
 
       const gearWrap = el('div', 'og-gear-wrap')
       const gearBtn = el('button', 'og-icon-btn')
@@ -1790,11 +2224,13 @@ export function mountPanel(
         'aria-label',
         himmesLocked
           ? 'Connection settings (paused import)'
-          : attn === 'error'
-            ? 'Connection settings (needs attention)'
-            : attn === 'warn'
-              ? 'Connection settings (warning)'
-              : 'Connection settings'
+          : consoleLocked
+            ? 'Connection settings (Console setup pending)'
+            : attn === 'error'
+              ? 'Connection settings (needs attention)'
+              : attn === 'warn'
+                ? 'Connection settings (warning)'
+                : 'Connection settings'
       )
       gearBtn.appendChild(icon('gear'))
       gearBtn.addEventListener('click', () => openConnectionDialog())
@@ -1808,7 +2244,8 @@ export function mountPanel(
       }
 
       const isOn = isLiveListenerOn(cur)
-      const switchBtn = el('button', `og-switch-btn${himmesLocked ? ' og-is-disabled' : ''}`)
+      const lockLiveToggle = himmesLocked || (consoleLocked && !isOn)
+      const switchBtn = el('button', `og-switch-btn${lockLiveToggle ? ' og-is-disabled' : ''}`)
       switchBtn.type = 'button'
       switchBtn.setAttribute('data-focus-id', 'top-listener-switch')
       switchBtn.setAttribute('role', 'switch')
@@ -1817,9 +2254,11 @@ export function mountPanel(
         'aria-label',
         himmesLocked
           ? 'Google Chat listener (locked until import is resolved)'
-          : 'Google Chat listener (global)'
+          : consoleLocked && !isOn
+            ? 'Google Chat listener (locked until Console setup is verified)'
+            : 'Google Chat listener (global)'
       )
-      switchBtn.disabled = isBusy('toggle') || himmesLocked
+      switchBtn.disabled = isBusy('toggle') || lockLiveToggle
       const track = el('span', `og-switch-track${isOn ? ' og-switch-track-on' : ''}`)
       track.setAttribute('aria-hidden', 'true')
       track.appendChild(el('span', 'og-switch-thumb'))
@@ -1835,17 +2274,27 @@ export function mountPanel(
           (next) => {
             applySnap(next)
             if (next.inlineFeedback?.tone === 'warning' || next.inlineFeedback?.tone === 'danger') {
+              setError('listener', next.inlineFeedback.text)
               announce(next.inlineFeedback.text)
             } else {
+              clearErrorFor('listener')
               announce(isLiveListenerOn(next) ? 'Listener active' : 'Listener paused')
             }
-          }
+          },
+          'listener'
         )
       })
 
       actions.append(gearWrap, switchBtn)
       header.appendChild(actions)
       wrap.appendChild(header)
+      const listenerErr = getSectionError('listener')
+      if (listenerErr) {
+        const errNode = el('p', 'og-err-text', listenerErr)
+        errNode.setAttribute('role', 'alert')
+        errNode.setAttribute('data-listener-error', 'true')
+        wrap.appendChild(errNode)
+      }
       if (himmesLocked) {
         const lockRow = el('div', 'og-actions-between')
         lockRow.appendChild(el('p', 'og-muted', 'Listener locked until import is resolved.'))
@@ -1855,6 +2304,14 @@ export function mountPanel(
         openBtn.addEventListener('click', () => openConnectionDialog())
         lockRow.appendChild(openBtn)
         wrap.appendChild(lockRow)
+      } else if (consoleLocked && !isOn) {
+        const lockNote = el(
+          'p',
+          'og-muted',
+          'Listener cannot go Live until Google Cloud Console setup is verified.'
+        )
+        lockNote.setAttribute('data-console-lock-note', 'true')
+        wrap.appendChild(lockNote)
       }
     } else {
       header.appendChild(el('span', 'og-step-pill', `Step ${cur.setupStep} of 3`))
@@ -2157,6 +2614,68 @@ export function mountPanel(
   const renderConnectedWorkspace = (cur: ConnectorUiSnapshot): void => {
     const conn = cur.connection!
     const himmesLocked = isHimmesListenerLocked(cur)
+
+    // Render workspace-level recovery banners (sign-in / auth failure, in-flight login, Console handoff, missing credential).
+    const workspaceAuthFix = cur.health?.items.find(
+      (i) =>
+        i.status !== 'pass' &&
+        (i.fixAction === 'signin' ||
+          (i.id === 'auth' && (i.fixAction === 'replace-key' || i.fixAction === 'switch-keyless')))
+    )
+    if (workspaceAuthFix && workspaceAuthFix.fixAction) {
+      const authCard = el('div', 'og-card')
+      authCard.setAttribute('data-workspace-auth-fix', 'true')
+      const aHead = el('div', 'og-section-head')
+      aHead.append(
+        el('h2', 'og-h3', workspaceAuthFix.label),
+        el('span', `og-badge ${workspaceAuthFix.status === 'fail' ? 'og-badge-err' : 'og-badge-warn'}`, workspaceAuthFix.status === 'fail' ? 'Alert' : 'Warning')
+      )
+      authCard.append(aHead, el('p', 'og-muted', workspaceAuthFix.detail))
+      const wsAuthErr = getSectionError('dialog')
+      if (wsAuthErr) {
+        const errNode = el('p', 'og-err-text', wsAuthErr)
+        errNode.setAttribute('role', 'alert')
+        authCard.appendChild(errNode)
+      }
+      const aAct = el('div', 'og-actions-end')
+      const fixAction = workspaceAuthFix.fixAction
+      const fixBusy = fixAction === 'signin' ? isSignInInFlight(cur) : isBusy(healthFixBusyKey(fixAction))
+      const fixBtn = el('button', 'og-btn og-btn-primary')
+      fixBtn.type = 'button'
+      fixBtn.setAttribute('data-focus-id', 'workspace-auth-fix-btn')
+      fixBtn.disabled = fixBusy
+      fixBtn.append(
+        el(
+          'span',
+          '',
+          fixBusy
+            ? healthFixBusyLabel(fixAction)
+            : workspaceAuthFix.fixLabel ?? healthFixDefaultLabel(fixAction)
+        )
+      )
+      if (fixAction === 'signin') fixBtn.appendChild(rtlIcon('external'))
+      fixBtn.addEventListener('click', () => runHealthFix(workspaceAuthFix, 'root'))
+      aAct.appendChild(fixBtn)
+      authCard.appendChild(aAct)
+      mainEl.appendChild(authCard)
+    } else if (!settingsOpen) {
+      const strayDlgErr = getSectionError('dialog')
+      if (strayDlgErr) {
+        const errNode = el('p', 'og-err-text', strayDlgErr)
+        errNode.setAttribute('role', 'alert')
+        mainEl.appendChild(errNode)
+      }
+    }
+
+    const wsLoginBanner = renderLoginBanner(cur, 'dialog', 'root')
+    if (wsLoginBanner) mainEl.appendChild(wsLoginBanner)
+
+    const wsConsolePending = renderConsolePendingCard(cur, 'workspace')
+    if (wsConsolePending) mainEl.appendChild(wsConsolePending)
+
+    const wsCredRecovery = renderCredentialRecoveryCard(cur, 'workspace')
+    if (wsCredRecovery) mainEl.appendChild(wsCredRecovery)
+
     const sections = buildBotSections(cur)
     focusedBotId = resolveFocusedBotId(sections, focusedBotId, cur.selectedBotId)
     const focused = sections.find((s) => s.bot.id === focusedBotId) ?? sections[0]
@@ -2206,15 +2725,16 @@ export function mountPanel(
       retryBtn.setAttribute('data-focus-id', `retry-host-${focused.bot.id}`)
       retryBtn.disabled = isBusy('retry-host')
       retryBtn.addEventListener('click', () => {
-        void request(
-          'retry-host',
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.healthFix', { action: 'retry-host' }),
-          (next) => {
-            applySnap(next)
-            const nowOnline = next.routes.filter((r) => r.botId === focused.bot.id).every((r) => r.hostOnline)
-            announce(nowOnline ? `${focused.bot.hostLabel} is online` : `${focused.bot.hostLabel} is still offline`)
+        runHealthFix(
+          {
+            id: 'orca',
+            label: focused.bot.hostLabel,
+            status: 'warn',
+            detail: '',
+            fixAction: 'retry-host',
+            fixLabel: 'Retry host'
           },
-          'host'
+          'root'
         )
       })
       oAct.appendChild(retryBtn)
@@ -2857,19 +3377,29 @@ export function mountPanel(
 
   const renderSetupStep1 = (cur: ConnectorUiSnapshot): void => {
     const provBusy = isBusy('provision')
-    const signInBusy = isBusy('signin')
+    const signInBusy = isSignInInFlight(cur)
     const discBusy = isBusy('discovery')
-    const cliMissing =
-      cur.preflight.state === 'error' && /not installed/i.test(cur.preflight.summary)
+    const preflightBusy = isBusy('preflight')
+    const cliMissing = cur.preflight.state === 'cli-missing'
     const needsSignIn =
       !cliMissing && (!cur.gcloudSignedInAccount || cur.preflight.state === 'signed-out')
     const effectiveManual =
       !cliMissing && !needsSignIn && (manualProjectMode || cur.projects.length === 0)
+    const accounts = cur.gcloudAccounts ?? []
+    const hasAccountChoices =
+      accounts.length > 1 || accounts.some((a) => a !== cur.gcloudSignedInAccount)
 
-    const triggerSignIn = () => {
+    const triggerSignIn = (account?: string) => {
+      if (isSignInInFlight(snap)) return
+      accountChooserOpen = false
       void request(
         'signin',
-        () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, { timeoutMs: 120_000 }),
+        () =>
+          frameApi.plugin.request<ConnectorUiSnapshot>(
+            'ui.gcloudSignIn',
+            account ? { account } : undefined,
+            { timeoutMs: SIGNIN_TIMEOUT_MS }
+          ),
         (next) => {
           if (next.projects.length > 0) {
             manualProjectMode = false
@@ -2887,6 +3417,23 @@ export function mountPanel(
                 : `Signed in as ${next.gcloudSignedInAccount}`
             )
           }
+        },
+        'setup'
+      )
+    }
+
+    const triggerSelectProject = (projectId: string) => {
+      void request(
+        'preflight',
+        () =>
+          frameApi.plugin.request<ConnectorUiSnapshot>(
+            'ui.selectProject',
+            { projectId },
+            { timeoutMs: PROJECT_PREFLIGHT_TIMEOUT_MS }
+          ),
+        (next) => {
+          applySnap(next)
+          announce(`Checked project ${projectId}`)
         },
         'setup'
       )
@@ -2963,13 +3510,49 @@ export function mountPanel(
     // Google Cloud CLI missing / sign-in-first block
     if (cliMissing) {
       const cliBox = el('div', 'og-modal-callout')
-      cliBox.append(
-        el('h3', 'og-h3', 'Google Cloud CLI required'),
-        el('p', 'og-muted', 'Install gcloud so Orca can sign in and list your Google Cloud projects.')
-      )
-      const cmdBlock = el('pre', 'og-mono-block', 'brew install --cask google-cloud-sdk')
-      cmdBlock.setAttribute('dir', 'ltr')
-      cliBox.appendChild(cmdBlock)
+      cliBox.appendChild(el('h3', 'og-h3', 'Google Cloud CLI required'))
+      if (cur.preflight.cliErrorReason) {
+        const reasonEl = el('p', 'og-err-text', cur.preflight.cliErrorReason)
+        reasonEl.setAttribute('data-cli-error-reason', 'true')
+        cliBox.appendChild(reasonEl)
+      } else {
+        const osPlatform = cur.platform ?? cur.lastProbe?.platform
+        if (osPlatform === 'darwin') {
+          cliBox.appendChild(
+            el('p', 'og-muted', 'Install gcloud so Orca can sign in and list your Google Cloud projects.')
+          )
+          const cmdBlock = el('pre', 'og-mono-block', 'brew install --cask gcloud-cli')
+          cmdBlock.setAttribute('dir', 'ltr')
+          cliBox.appendChild(cmdBlock)
+        } else if (osPlatform === 'linux') {
+          cliBox.appendChild(
+            el(
+              'p',
+              'og-muted',
+              'Install the Google Cloud CLI Linux package (apt/dnf) or snap so Orca can sign in and list your Google Cloud projects.'
+            )
+          )
+          const cmdBlock = el('pre', 'og-mono-block', 'sudo snap install google-cloud-cli --classic')
+          cmdBlock.setAttribute('dir', 'ltr')
+          cliBox.appendChild(cmdBlock)
+        } else if (osPlatform === 'win32') {
+          cliBox.appendChild(
+            el(
+              'p',
+              'og-muted',
+              'Download and run the Google Cloud CLI Windows installer (GoogleCloudSDKInstaller.exe), then check again.'
+            )
+          )
+        } else {
+          cliBox.appendChild(
+            el(
+              'p',
+              'og-muted',
+              'Install the Google Cloud CLI using the official install guide so Orca can sign in and list your projects.'
+            )
+          )
+        }
+      }
       const cliAct = el('div', 'og-actions-end')
       const installBtn = el('button', 'og-btn')
       installBtn.type = 'button'
@@ -3025,6 +3608,25 @@ export function mountPanel(
           )
         )
       }
+      if (accounts.length > 1) {
+        const acctList = el('div', 'og-stack-sm')
+        acctList.setAttribute('data-account-chooser', 'true')
+        acctList.appendChild(el('span', 'og-field-label', 'Use an existing gcloud account'))
+        for (const acct of accounts) {
+          const acctBtn = el('button', 'og-btn og-account-btn')
+          acctBtn.type = 'button'
+          acctBtn.setAttribute('data-account-option', acct)
+          acctBtn.setAttribute('data-focus-id', `setup-account-${acct}`)
+          acctBtn.disabled = signInBusy
+          acctBtn.appendChild(el('span', '', acct))
+          if (acct === cur.gcloudSignedInAccount) {
+            acctBtn.appendChild(el('span', 'og-badge', 'Current'))
+          }
+          acctBtn.addEventListener('click', () => triggerSignIn(acct))
+          acctList.appendChild(acctBtn)
+        }
+        authBox.appendChild(acctList)
+      }
       const authAct = el('div', 'og-actions-end')
       const signInBtn = el('button', 'og-btn og-btn-primary')
       signInBtn.type = 'button'
@@ -3038,7 +3640,7 @@ export function mountPanel(
         ),
         rtlIcon('external')
       )
-      signInBtn.addEventListener('click', triggerSignIn)
+      signInBtn.addEventListener('click', () => triggerSignIn())
       authAct.appendChild(signInBtn)
       authBox.appendChild(authAct)
       if (!cur.gcloudSignedInAccount) {
@@ -3055,10 +3657,54 @@ export function mountPanel(
       switchBtn.setAttribute('aria-label', 'Switch Google account')
       switchBtn.setAttribute('data-focus-id', 'setup-switch-account')
       switchBtn.disabled = signInBusy
-      switchBtn.addEventListener('click', triggerSignIn)
+      switchBtn.addEventListener('click', () => {
+        if (hasAccountChoices) {
+          accountChooserOpen = !accountChooserOpen
+          render()
+          return
+        }
+        triggerSignIn()
+      })
       acctEnd.appendChild(switchBtn)
       acctRow.appendChild(acctEnd)
       card.appendChild(acctRow)
+
+      if (accountChooserOpen && accounts.length > 0) {
+        const chooser = el('div', 'og-modal-callout')
+        chooser.setAttribute('data-account-chooser', 'true')
+        chooser.appendChild(el('span', 'og-field-label', 'Choose a Google account'))
+        const list = el('div', 'og-stack-sm')
+        for (const acct of accounts) {
+          const acctBtn = el('button', 'og-btn og-account-btn')
+          acctBtn.type = 'button'
+          acctBtn.setAttribute('data-account-option', acct)
+          acctBtn.setAttribute('data-focus-id', `setup-account-${acct}`)
+          acctBtn.disabled = signInBusy
+          acctBtn.appendChild(el('span', '', acct))
+          if (acct === cur.gcloudSignedInAccount) {
+            acctBtn.appendChild(el('span', 'og-badge', 'Current'))
+          }
+          acctBtn.addEventListener('click', () => triggerSignIn(acct))
+          list.appendChild(acctBtn)
+        }
+        chooser.appendChild(list)
+        const chooserAct = el('div', 'og-actions-end')
+        const closeChooserBtn = el('button', 'og-btn og-btn-ghost og-btn-sm', 'Cancel')
+        closeChooserBtn.type = 'button'
+        closeChooserBtn.addEventListener('click', () => {
+          accountChooserOpen = false
+          render()
+        })
+        const newAcctBtn = el('button', 'og-btn og-btn-primary og-btn-sm')
+        newAcctBtn.type = 'button'
+        newAcctBtn.setAttribute('data-focus-id', 'setup-signin-new-account')
+        newAcctBtn.disabled = signInBusy
+        newAcctBtn.append(el('span', '', 'Sign in with new account'), rtlIcon('external'))
+        newAcctBtn.addEventListener('click', () => triggerSignIn())
+        chooserAct.append(closeChooserBtn, newAcctBtn)
+        chooser.appendChild(chooserAct)
+        card.appendChild(chooser)
+      }
 
       // Project selector / manual entry (shown once signed in with a valid session)
       const projWrap = el('div', 'og-stack-sm')
@@ -3121,15 +3767,7 @@ export function mountPanel(
         select.addEventListener('change', () => {
           showProjectPicker = false
           manualProjectDraft = select.value
-          void request(
-            null,
-            () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: select.value }),
-            (next) => {
-              applySnap(next)
-              announce(`Checked project ${select.value}`)
-            },
-            'setup'
-          )
+          triggerSelectProject(select.value)
         })
         selectHost.appendChild(selWrap)
         if (filtered.length > 100) {
@@ -3166,15 +3804,7 @@ export function mountPanel(
           announce(manualFormatMsg)
           return
         }
-        void request(
-          null,
-          () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.selectProject', { projectId: trimmed }),
-          (next) => {
-            applySnap(next)
-            announce(`Checked project ${trimmed}`)
-          },
-          'setup'
-        )
+        triggerSelectProject(trimmed)
       }
 
       if (!effectiveManual) {
@@ -3182,7 +3812,7 @@ export function mountPanel(
         syncManualState()
         projWrap.appendChild(selectHost)
       } else {
-        if (cur.projects.length === 0 && cur.preflight.state !== 'error') {
+        if (cur.projects.length === 0 && cur.preflight.state !== 'error' && !cur.projectsError) {
           projWrap.appendChild(
             el('p', 'og-muted', 'No projects returned for this account. Switch account, refresh, or enter a project ID.')
           )
@@ -3218,6 +3848,22 @@ export function mountPanel(
         projWrap.append(manualInput, manualErrEl)
       }
 
+      if (cur.projectsTruncated) {
+        const truncEl = el(
+          'p',
+          'og-muted',
+          "Showing the first 200 projects — enter a Project ID manually if yours isn't listed."
+        )
+        truncEl.setAttribute('data-projects-truncated', 'true')
+        projWrap.appendChild(truncEl)
+      }
+      if (cur.projectsError) {
+        const projErrEl = el('p', 'og-err-text', cur.projectsError)
+        projErrEl.setAttribute('role', 'alert')
+        projErrEl.setAttribute('data-projects-error', 'true')
+        projWrap.appendChild(projErrEl)
+      }
+
       if (cur.projects.length > 0 || effectiveManual) {
         const modeRow = el('div', 'og-actions-between')
         if (cur.projects.length > 0) {
@@ -3244,6 +3890,13 @@ export function mountPanel(
       card.appendChild(projWrap)
     }
 
+    const step1LoginBanner = renderLoginBanner(cur, 'setup', 'root')
+    if (step1LoginBanner) card.appendChild(step1LoginBanner)
+
+    const wsNote = el('p', 'og-muted', cur.preflight.workspaceNote || WORKSPACE_FALLBACK_NOTE)
+    wsNote.setAttribute('data-workspace-note', 'true')
+    card.appendChild(wsNote)
+
     // Preflight feedback (gated against stale project IDs)
     const draftMatchesChecked =
       !effectiveManual ||
@@ -3253,6 +3906,7 @@ export function mountPanel(
       (!cur.preflight.projectId || cur.preflight.projectId === (cur.selectedProjectId ?? ''))
     const isCollision =
       !cliMissing && !needsSignIn && cur.preflight.state === 'collision' && preflightMatches && !showProjectPicker
+    const recheckProjectId = cur.selectedProjectId ?? cur.preflight.projectId ?? manualProjectDraft.trim()
 
     if (!cliMissing && !needsSignIn) {
       if (cur.preflight.state === 'checking') {
@@ -3274,6 +3928,15 @@ export function mountPanel(
           )
         )
         card.appendChild(row)
+        if (cur.preflight.saCreationBlocked || cur.preflight.detail) {
+          card.appendChild(
+            el(
+              'p',
+              cur.preflight.saCreationBlocked ? 'og-warn-text' : 'og-muted',
+              cur.preflight.detail ?? 'Org policy may block creating a new service account.'
+            )
+          )
+        }
       } else if (isCollision && cur.preflight.existingApp) {
         const colBox = el('div', 'og-modal-callout')
         const colHead = el('div', 'og-section-head')
@@ -3289,12 +3952,16 @@ export function mountPanel(
           void request(
             'provision',
             () =>
-              frameApi.plugin.request<ConnectorUiSnapshot>('ui.startProvision', {
-                botId: cur.selectedBotId ?? cur.bots[0]?.id ?? '',
-                projectId: cur.selectedProjectId ?? '',
-                authMode: cur.preflight.authMode,
-                useExistingApp: true
-              }),
+              frameApi.plugin.request<ConnectorUiSnapshot>(
+                'ui.startProvision',
+                {
+                  botId: cur.selectedBotId ?? cur.bots[0]?.id ?? '',
+                  projectId: cur.selectedProjectId ?? '',
+                  authMode: cur.preflight.authMode,
+                  useExistingApp: true
+                },
+                { timeoutMs: PROVISION_START_TIMEOUT_MS }
+              ),
             (next) => {
               applySnap(next)
               if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
@@ -3329,11 +3996,33 @@ export function mountPanel(
           box.appendChild(el('pre', 'og-mono-block', cur.preflight.missingPermissions.join('\n')))
         }
         box.appendChild(
-          el('p', 'og-muted', 'Ask a project admin to grant these roles, or choose another project.')
+          el('p', 'og-muted', 'Ask a project admin to grant these permissions, or choose another project.')
         )
+        if (recheckProjectId) {
+          const act = el('div', 'og-actions-end')
+          const recheckBtn = el('button', 'og-btn og-btn-sm', preflightBusy ? 'Checking…' : 'Check again')
+          recheckBtn.type = 'button'
+          recheckBtn.setAttribute('data-focus-id', 'setup-preflight-recheck')
+          recheckBtn.disabled = preflightBusy
+          recheckBtn.addEventListener('click', () => triggerSelectProject(recheckProjectId))
+          act.appendChild(recheckBtn)
+          box.appendChild(act)
+        }
         card.appendChild(box)
       } else if (cur.preflight.state === 'error') {
-        card.appendChild(el('p', 'og-err-text', cur.preflight.detail ?? cur.preflight.summary))
+        const errBox = el('div', 'og-modal-callout')
+        errBox.appendChild(el('p', 'og-err-text', cur.preflight.detail ?? cur.preflight.summary))
+        if (recheckProjectId) {
+          const act = el('div', 'og-actions-end')
+          const recheckBtn = el('button', 'og-btn og-btn-sm', preflightBusy ? 'Checking…' : 'Check again')
+          recheckBtn.type = 'button'
+          recheckBtn.setAttribute('data-focus-id', 'setup-preflight-recheck')
+          recheckBtn.disabled = preflightBusy
+          recheckBtn.addEventListener('click', () => triggerSelectProject(recheckProjectId))
+          act.appendChild(recheckBtn)
+          errBox.appendChild(act)
+        }
+        card.appendChild(errBox)
       }
     }
 
@@ -3353,7 +4042,9 @@ export function mountPanel(
         !provBusy
       const reason =
         cliMissing
-          ? 'Install Google Cloud CLI first.'
+          ? cur.preflight.cliErrorReason
+            ? 'Fix Google Cloud CLI configuration first.'
+            : 'Install Google Cloud CLI first.'
           : needsSignIn
             ? 'Sign in to Google Cloud first.'
             : !cur.selectedBotId || !cur.selectedProjectId
@@ -3379,12 +4070,16 @@ export function mountPanel(
         void request(
           'provision',
           () =>
-            frameApi.plugin.request<ConnectorUiSnapshot>('ui.startProvision', {
-              botId: cur.selectedBotId!,
-              projectId: cur.selectedProjectId!,
-              authMode: cur.preflight.authMode,
-              useExistingApp: false
-            }),
+            frameApi.plugin.request<ConnectorUiSnapshot>(
+              'ui.startProvision',
+              {
+                botId: cur.selectedBotId!,
+                projectId: cur.selectedProjectId!,
+                authMode: cur.preflight.authMode,
+                useExistingApp: false
+              },
+              { timeoutMs: PROVISION_START_TIMEOUT_MS }
+            ),
           (next) => {
             applySnap(next)
             if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
@@ -3591,6 +4286,9 @@ export function mountPanel(
         card.appendChild(box)
       }
 
+      const step2LoginBanner = renderLoginBanner(cur, 'setup', 'root')
+      if (step2LoginBanner) card.appendChild(step2LoginBanner)
+
       const setupErr = getSectionError('setup')
       if (setupErr) card.appendChild(el('p', 'og-err-text', setupErr))
       const fbNode = renderFeedback(cur, setupErr)
@@ -3613,8 +4311,14 @@ export function mountPanel(
       })
       actions.appendChild(cancelBtn)
       if (job.status === 'failed') {
-        const retryBtn = el('button', 'og-btn og-btn-primary', provBusy ? 'Retrying…' : 'Retry step')
+        const sessionExpired = isSessionExpiredProvision(cur, job)
+        const retryBtn = el(
+          'button',
+          sessionExpired ? 'og-btn' : 'og-btn og-btn-primary',
+          provBusy ? 'Retrying…' : 'Retry step'
+        )
         retryBtn.type = 'button'
+        retryBtn.setAttribute('data-focus-id', 'prov-retry-btn')
         retryBtn.disabled = provBusy
         retryBtn.addEventListener('click', () => {
           void request(
@@ -3623,6 +4327,7 @@ export function mountPanel(
             (next) => {
               applySnap(next)
               if (next.inlineFeedback?.tone === 'warning' || next.inlineFeedback?.tone === 'danger') {
+                setError('setup', next.inlineFeedback.text)
                 announce(next.inlineFeedback.text)
               } else {
                 announce('Retrying provisioning')
@@ -3632,7 +4337,72 @@ export function mountPanel(
           )
         })
         actions.appendChild(retryBtn)
+
+        if (sessionExpired) {
+          const signInBusy = isSignInInFlight(cur)
+          const signInBtn = el('button', 'og-btn og-btn-primary')
+          signInBtn.type = 'button'
+          signInBtn.setAttribute('data-focus-id', 'prov-signin-btn')
+          signInBtn.disabled = signInBusy
+          signInBtn.append(
+            el('span', '', signInBusy ? 'Signing in…' : 'Sign in again'),
+            rtlIcon('external')
+          )
+          signInBtn.addEventListener('click', () => {
+            if (isSignInInFlight(snap)) return
+            void request(
+              'signin',
+              () =>
+                frameApi.plugin.request<ConnectorUiSnapshot>('ui.gcloudSignIn', undefined, {
+                  timeoutMs: SIGNIN_TIMEOUT_MS
+                }),
+              (next) => {
+                applySnap(next)
+                if (next.inlineFeedback?.tone === 'danger' || next.inlineFeedback?.tone === 'warning') {
+                  setError('setup', next.inlineFeedback.text)
+                  announce(next.inlineFeedback.text)
+                } else if (next.gcloudSignedInAccount) {
+                  clearErrorFor('setup')
+                  announce(`Signed in as ${next.gcloudSignedInAccount}`)
+                }
+              },
+              'setup'
+            )
+          })
+          actions.appendChild(signInBtn)
+        }
       } else if (job.status === 'needs-console' && cur.connection) {
+        if (cur.connection.consolePending) {
+          const verifyBtn = el(
+            'button',
+            'og-btn',
+            isBusy('verify-console') ? 'Verifying…' : 'Verify setup'
+          )
+          verifyBtn.type = 'button'
+          verifyBtn.setAttribute('data-focus-id', 'step2-verify-console')
+          verifyBtn.disabled = isBusy('verify-console')
+          verifyBtn.addEventListener('click', () => {
+            void request(
+              'verify-console',
+              () => frameApi.plugin.request<ConnectorUiSnapshot>('ui.verifyConsoleSetup'),
+              (next) => {
+                applySnap(next)
+                if (next.inlineFeedback?.tone === 'warning' || next.inlineFeedback?.tone === 'danger') {
+                  setError('setup', next.inlineFeedback.text)
+                  announce(next.inlineFeedback.text)
+                } else {
+                  announce(
+                    next.connection?.consolePending
+                      ? 'Console setup still pending'
+                      : 'Console setup verified'
+                  )
+                }
+              },
+              'setup'
+            )
+          })
+          actions.appendChild(verifyBtn)
+        }
         const contBtn = el('button', 'og-btn og-btn-primary', isBusy('pair') ? 'Starting…' : 'Continue to pairing')
         contBtn.type = 'button'
         contBtn.disabled = isBusy('pair')
@@ -3684,6 +4454,9 @@ export function mountPanel(
       )
       mainEl.appendChild(doneWrap)
     }
+
+    const pairCredRecovery = renderCredentialRecoveryCard(cur, 'pairing')
+    if (pairCredRecovery) mainEl.appendChild(pairCredRecovery)
 
     if (pairing.status === 'confirming' || pairing.status === 'sending-reply') {
       const card = el('div', 'og-card og-stack-sm')
@@ -3871,7 +4644,10 @@ export function mountPanel(
     const isFailed = pairing.status === 'failed'
 
     if (isFailed) {
-      card.appendChild(el('p', 'og-err-text', pairing.error || 'Pairing failed. Request a new code.'))
+      const failErr = el('p', 'og-err-text', pairing.error || 'Pairing failed. Request a new code.')
+      failErr.setAttribute('role', 'alert')
+      failErr.setAttribute('data-pairing-error', 'true')
+      card.appendChild(failErr)
     } else if (!isExpired) {
       // Integrated pairing code box with in-place icon-only Copy button (Q7, AGY-01, CODEX-20)
       const codeBlock = el('div', 'og-stack-sm')
@@ -3995,7 +4771,12 @@ export function mountPanel(
 
     const pairErr = getSectionError('pairing')
     if (pairErr && pairErr !== pairing.error) card.appendChild(el('p', 'og-err-text', pairErr))
-    if (pairing.error && !isFailed) card.appendChild(el('p', 'og-err-text', pairing.error))
+    if (pairing.error && !isFailed) {
+      const pErrEl = el('p', 'og-err-text', pairing.error)
+      pErrEl.setAttribute('role', 'alert')
+      pErrEl.setAttribute('data-pairing-error', 'true')
+      card.appendChild(pErrEl)
+    }
 
     if (pairing.showTroubleshoot) {
       const tb = document.createElement('details')
