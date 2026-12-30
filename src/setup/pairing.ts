@@ -67,6 +67,10 @@ export class PairingManager {
     connectionId: string
     mode: 'dm' | 'space'
     targetBotId: string
+    intent?: 'pair' | 'add-person'
+    targetRouteId?: string
+    targetSpaceName?: string
+    targetSpaceLabel?: string
   }): PairingState {
     const now = this.now()
     let code = generatePairingCode()
@@ -77,6 +81,10 @@ export class PairingManager {
       jobId: `pair-${randomBytes(4).toString('hex')}`,
       mode: params.mode,
       targetBotId: params.targetBotId,
+      ...(params.intent ? { intent: params.intent } : {}),
+      ...(params.targetRouteId ? { targetRouteId: params.targetRouteId } : {}),
+      ...(params.targetSpaceName ? { targetSpaceName: params.targetSpaceName } : {}),
+      ...(params.targetSpaceLabel ? { targetSpaceLabel: params.targetSpaceLabel } : {}),
       code,
       status: 'listening',
       expiresAt: now + PAIRING_TTL_MS,
@@ -185,7 +193,14 @@ export class PairingManager {
     appDisplayName: string
   ): Promise<
     | { ok: false; restarted: PairingState | null; error?: string }
-    | { ok: true; candidate: PairingCandidate; targetBotId: string }
+    | {
+        ok: true
+        candidate: PairingCandidate
+        targetBotId: string
+        intent?: 'pair' | 'add-person'
+        targetRouteId?: string
+        targetSpaceName?: string
+      }
   > {
     if (!this.session) {
       return { ok: false, restarted: null, error: 'No active pairing session.' }
@@ -194,13 +209,20 @@ export class PairingManager {
       const restarted = this.start({
         connectionId: this.session.connectionId,
         mode: this.session.state.mode,
-        targetBotId: this.session.state.targetBotId
+        targetBotId: this.session.state.targetBotId,
+        intent: this.session.state.intent,
+        targetRouteId: this.session.state.targetRouteId,
+        targetSpaceName: this.session.state.targetSpaceName,
+        targetSpaceLabel: this.session.state.targetSpaceLabel
       })
       return { ok: false, restarted }
     }
 
     const candidate = this.session.state.candidate
     const targetBotId = this.session.state.targetBotId
+    const intent = this.session.state.intent
+    const targetRouteId = this.session.state.targetRouteId
+    const targetSpaceName = this.session.state.targetSpaceName
     this.session.state = { ...this.session.state, status: 'sending-reply' }
     this.deps.onUpdate({ ...this.session.state })
 
@@ -221,7 +243,14 @@ export class PairingManager {
       )
       this.session = null
       this.deps.onUpdate(null)
-      return { ok: true, candidate, targetBotId }
+      return {
+        ok: true,
+        candidate,
+        targetBotId,
+        ...(intent ? { intent } : {}),
+        ...(targetRouteId ? { targetRouteId } : {}),
+        ...(targetSpaceName ? { targetSpaceName } : {})
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       this.session.state = {

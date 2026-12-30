@@ -62,6 +62,16 @@ export type UiScenarioName =
   | 'connected-check-error'
   | 'import-himmes-paused'
 
+export type BotAvatar =
+  | {
+      kind: 'image'
+      dataUri: string
+      backgroundColor?: string
+      source: 'upload' | 'mascot' | 'synthetic'
+    }
+  | { kind: 'emoji'; emoji: string; backgroundColor?: string }
+  | { kind: 'initials'; initials: string; backgroundColor: string }
+
 export type BotOption = {
   id: string
   name: string
@@ -69,6 +79,8 @@ export type BotOption = {
   hostLabel: string
   online: boolean
   paused?: boolean
+  avatar?: BotAvatar
+  specialty?: string | null
 }
 
 export type GcpProjectOption = {
@@ -85,6 +97,7 @@ export type ExistingChatApp = {
 
 export type PreflightStatus = {
   state: 'idle' | 'checking' | 'ready' | 'collision' | 'missing-iam' | 'signed-out' | 'error'
+  projectId?: string
   authMode: AuthMode
   keyPolicyBlocked?: boolean
   billingEnabled?: boolean
@@ -132,6 +145,10 @@ export type PairingState = {
   jobId: string
   mode: 'dm' | 'space'
   targetBotId: string
+  intent?: 'pair' | 'add-person'
+  targetRouteId?: string
+  targetSpaceName?: string
+  targetSpaceLabel?: string
   code: string
   status: 'listening' | 'confirming' | 'sending-reply' | 'failed' | 'expired'
   expiresAt: number
@@ -164,6 +181,7 @@ export type ThreadSummary = {
   id: string
   title: string
   routeLabel: string
+  botId?: string
   botName: string
   updatedAt: number
 }
@@ -205,6 +223,7 @@ export type ConnectionRecord = {
   subscription: string
   authMode: AuthMode
   hostMachineLabel: string
+  desiredState?: 'running' | 'paused'
   lastPullAt: number | null
   lastEventAt: number | null
   capabilities: {
@@ -267,7 +286,12 @@ declare module 'orca' {
     'ui.retryProvision': { output: ConnectorUiSnapshot }
     /** Starts a fresh pairing challenge session. */
     'ui.startPairing': {
-      input: { mode: 'dm' | 'space'; botId?: string }
+      input: {
+        mode: 'dm' | 'space'
+        botId?: string
+        intent?: 'pair' | 'add-person'
+        targetRouteId?: string
+      }
       output: ConnectorUiSnapshot
     }
     /** Cancels the active pairing session. */

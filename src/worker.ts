@@ -20,6 +20,7 @@ import {
 import type { MarkupSyntax } from './gchat/markdown'
 import { PubSubClient } from './gchat/pubsub'
 import { GoogleChatRestTransport } from './gchat/transport'
+import { resolveLocalBotAvatars } from './orca/avatars'
 import {
   createDefaultExecRunner,
   OrcaBridge,
@@ -97,6 +98,8 @@ type LiveRuntime = {
   exec: ExecRunner
   store: ConnectorStore
   bridge: OrcaBridge
+  getOrcaBin: () => Promise<string | null>
+  envFn: () => Record<string, string | undefined>
   gcloud: GcloudClient
   provisioner: ProvisioningManager
   pairing: PairingManager
@@ -111,6 +114,7 @@ type LiveRuntime = {
   selectedProjectNumber: string | null
   selectedProjectName: string | null
   selectedMarkupSyntax: MarkupSyntax
+  preflightSeq: number
   preflight: PreflightStatus
   lastHealth: HealthCheckSummary | null
   inlineFeedback: ConnectorUiSnapshot['inlineFeedback']
@@ -355,6 +359,10 @@ export function invalidateRoutesInState(
   }
 }
 
+function isHimmesUnresolved(importState: PersistedConnectorState['importState']): boolean {
+  return importState?.source === 'himmes'
+}
+
 async function ensureLiveRuntime(orca: OrcaWorkerApi): Promise<LiveRuntime> {
   if (live) return live
   const exec = (await getExecRunnerForRuntime()) ?? {
@@ -398,6 +406,8 @@ async function ensureLiveRuntime(orca: OrcaWorkerApi): Promise<LiveRuntime> {
     exec,
     store,
     bridge,
+    getOrcaBin,
+    envFn,
     gcloud,
     provisioner,
     pairing: null as unknown as PairingManager,
@@ -412,6 +422,7 @@ async function ensureLiveRuntime(orca: OrcaWorkerApi): Promise<LiveRuntime> {
     selectedProjectNumber: null,
     selectedProjectName: null,
     selectedMarkupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+    preflightSeq: 0,
     preflight: {
       state: 'idle',
       authMode: secretsInfo.status === 'os-keyring' ? 'sa-key' : 'keyless',
@@ -480,19 +491,37 @@ async function refreshDiscovery(rt: LiveRuntime): Promise<void> {
   // Bots discovery (local + paired remote).
   try {
     const { bots } = await rt.bridge.listBots()
+    const orcaBinPath = await rt.getOrcaBin()
+    const homeDir = rt.envFn().HOME ?? (activeDeps.env ? '' : undefined)
+    const avatars = await resolveLocalBotAvatars({
+      bots: bots.map((b) => ({ id: b.id, name: b.name, environment: b.environment })),
+      homeDir,
+      orcaBinPath
+    })
     rt.bots = bots.map((b) => ({
       id: b.id,
       name: b.name,
       environment: b.environment,
       hostLabel: b.hostLabel,
       online: b.online,
-      paused: b.paused
+      paused: b.paused,
+      avatar: avatars.get(b.id),
+      specialty: b.specialty
     }))
     rt.botAgents.clear()
     for (const b of bots) rt.botAgents.set(b.id, b.agent)
     if (!rt.selectedBotId && rt.bots.length > 0) {
       rt.selectedBotId = rt.bots[0].id
     }
+    const discoveredById = new Map(rt.bots.map((b) => [b.id, b]))
+    await rt.store.update((s) => {
+      for (const route of s.routes) {
+        const freshBot = discoveredById.get(route.botId)
+        if (!freshBot) continue
+        route.hostOnline = freshBot.online
+        route.hostLabel = freshBot.hostLabel
+      }
+    })
   } catch (err) {
     rt.orca.log(`bot discovery skipped: ${err instanceof Error ? err.message : String(err)}`)
   }
@@ -530,16 +559,39 @@ async function buildLiveUiSnapshot(rt: LiveRuntime): Promise<ConnectorUiSnapshot
   const lastProbe = await readLastProbe(rt.orca)
   const pairingState = rt.pairing.getState()
   const status = computeListenerStatus(st, Boolean(pairingState), rt.lastHealth)
-  const threads = Object.values(st.threads)
+  const routeById = new Map(st.routes.map((r) => [r.id, r]))
+  // Deduplicate Space thread aliases sharing (routeId, threadName/chatId) while keeping distinct DM generations.
+  const dedupedThreads = new Map<string, (typeof st.threads)[string]>()
+  for (const t of Object.values(st.threads)) {
+    const route = routeById.get(t.routeId)
+    const isSpace = route?.mode === 'space' || Boolean(t.threadName)
+    const dedupKey = isSpace ? `space:${t.routeId}:${t.threadName || t.chatId || t.key}` : `dm:${t.key}`
+    const prev = dedupedThreads.get(dedupKey)
+    if (!prev || t.updatedAt >= prev.updatedAt) {
+      dedupedThreads.set(dedupKey, t)
+    }
+  }
+  const perBotCounts = new Map<string, number>()
+  const threads = [...dedupedThreads.values()]
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 50)
-    .map((t) => ({
-      id: t.key,
-      title: t.title,
-      routeLabel: t.routeLabel,
-      botName: t.botName,
-      updatedAt: t.updatedAt
-    }))
+    .flatMap((t) => {
+      const route = routeById.get(t.routeId)
+      const botId = route?.botId
+      const capKey = botId ?? `__name:${t.botName}`
+      const seen = perBotCounts.get(capKey) ?? 0
+      if (seen >= 50) return []
+      perBotCounts.set(capKey, seen + 1)
+      return [
+        {
+          id: t.key,
+          title: t.title,
+          routeLabel: route?.spaceLabel || t.routeLabel,
+          ...(botId ? { botId } : {}),
+          botName: t.botName,
+          updatedAt: t.updatedAt
+        }
+      ]
+    })
 
   const conn = st.connection
   const setupStep: 1 | 2 | 3 = pairingState
@@ -582,6 +634,7 @@ async function buildLiveUiSnapshot(rt: LiveRuntime): Promise<ConnectorUiSnapshot
           subscription: conn.subscription,
           authMode: conn.authMode,
           hostMachineLabel: conn.hostMachineLabel,
+          desiredState: conn.desiredState,
           lastPullAt: conn.lastPullAt,
           lastEventAt: conn.lastEventAt,
           capabilities: {
@@ -637,6 +690,7 @@ function buildPreviewPreflight(
   if (!trimmed) {
     return {
       state: 'idle',
+      projectId: '',
       authMode: current.preflight.authMode,
       summary: 'Select a bot and Google Cloud project to check readiness.'
     }
@@ -644,6 +698,7 @@ function buildPreviewPreflight(
   if (trimmed === 'himmes-example-001') {
     return {
       state: 'collision',
+      projectId: trimmed,
       authMode: 'sa-key',
       keyPolicyBlocked: false,
       billingEnabled: true,
@@ -659,13 +714,15 @@ function buildPreviewPreflight(
   if (!PROJECT_ID_RE.test(trimmed)) {
     return {
       state: 'error',
+      projectId: trimmed,
       authMode: current.preflight.authMode,
       summary: 'Invalid project ID format',
-      detail: 'Use 6–30 lowercase letters, digits, or hyphens starting with a letter.'
+      detail: 'Use 6–30 lowercase letters, digits, or hyphens starting with a letter (no trailing hyphen).'
     }
   }
   return {
     state: 'ready',
+    projectId: trimmed,
     authMode: 'sa-key',
     keyPolicyBlocked: false,
     billingEnabled: true,
@@ -824,6 +881,94 @@ async function commitLive(rt: LiveRuntime): Promise<ConnectorUiSnapshot> {
   return snap
 }
 
+async function launchLiveProvision(
+  rt: LiveRuntime,
+  input: { botId: string; projectId: string; authMode: AuthMode; projectNumber: string }
+): Promise<ConnectorUiSnapshot> {
+  const jobId = `job-prov-${nowMs()}`
+  await rt.store.update((s) => {
+    s.provisionJob = {
+      jobId,
+      status: 'running',
+      percent: 5,
+      stages: [
+        { id: 'apis', label: 'Enable Google APIs', status: 'running' },
+        { id: 'pubsub', label: 'Create Pub/Sub stream', status: 'pending' },
+        { id: 'chat-app', label: 'Configure Chat app', status: 'pending' },
+        {
+          id: 'auth',
+          label: input.authMode === 'keyless' ? 'Bind keyless identity' : 'Save Keychain credential',
+          status: 'pending'
+        }
+      ]
+    }
+  })
+
+  // Run provisioning in background so panel request returns immediately.
+  void rt.provisioner
+    .run({
+      jobId,
+      projectId: input.projectId,
+      projectNumber: input.projectNumber,
+      displayName: 'Orca Helper',
+      account: rt.account!,
+      authMode: input.authMode,
+      secretsProtection: rt.secretsProtection,
+      secrets: rt.orca.secrets,
+      onProgress: (job) => {
+        void rt.store
+          .update((s) => {
+            s.provisionJob = job
+          })
+          .then(() => commitLive(rt))
+          .catch(() => {})
+      }
+    })
+    .then(async (result) => {
+      const conn: StoredConnection = {
+        id: result.connectionId,
+        appDisplayName: result.appDisplayName,
+        projectId: result.projectId,
+        projectNumber: result.projectNumber,
+        topic: result.topic,
+        subscription: result.subscription,
+        authMode: result.authMode,
+        markupSyntax: result.markupSyntax,
+        runtimeSaEmail: result.runtimeSaEmail,
+        operatorAccount: rt.account,
+        ...(result.keyId ? { keyId: result.keyId, keyOwnedByPlugin: result.keyOwnedByPlugin } : {}),
+        hostMachineLabel: 'this Mac',
+        desiredState: 'paused',
+        lastPullAt: null,
+        lastEventAt: null,
+        totalTurnsCompleted: 0,
+        proactiveReady: true
+      }
+      await rt.store.update((s) => {
+        s.connection = conn
+        if (!result.needsConsole) s.provisionJob = null
+      })
+      rt.tokenProviders.delete(conn.id)
+      rt.engine.invalidateTransport(conn.id)
+      if (!result.needsConsole) {
+        rt.pairing.start({ connectionId: conn.id, mode: 'dm', targetBotId: input.botId })
+        void rt.engine.startForConnection(conn).catch((err) => {
+          rt.orca.log(`pairing listener start warning: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      }
+      await commitLive(rt)
+    })
+    .catch((err) => {
+      rt.inlineFeedback = {
+        tone: 'danger',
+        text: err instanceof Error ? err.message : String(err)
+      }
+      void commitLive(rt)
+    })
+
+  return commitLive(rt)
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('probe.status', async () => readSnapshot(orca))
   orca.panels.handle('probe.runtime', async (input) =>
@@ -849,16 +994,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       rt.engine.invalidateTransport()
       rt.projects = await rt.gcloud.listProjects(account)
       if (rt.selectedProjectId) {
+        const checkedProjectId = rt.selectedProjectId
+        const seq = ++rt.preflightSeq
         rt.secretsProtection = (await detectSecretsProtection(orca)).status
         const res = await rt.gcloud.runProjectPreflight({
-          projectId: rt.selectedProjectId,
+          projectId: checkedProjectId,
           account,
           secretsProtection: rt.secretsProtection
         })
-        rt.preflight = res.preflight
-        rt.selectedProjectNumber = res.projectNumber
-        rt.selectedProjectName = res.projectName
-        rt.selectedMarkupSyntax = res.markupSyntax
+        if (seq === rt.preflightSeq && rt.selectedProjectId === checkedProjectId) {
+          rt.preflight = { ...res.preflight, projectId: checkedProjectId }
+          rt.selectedProjectNumber = res.projectNumber
+          rt.selectedProjectName = res.projectName
+          rt.selectedMarkupSyntax = res.markupSyntax
+        }
       }
       rt.inlineFeedback = { tone: 'success', text: `Signed in as ${account}` }
     } catch (err) {
@@ -894,15 +1043,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const rt = await ensureLiveRuntime(orca)
     const projectId = input.projectId.trim()
+    const seq = ++rt.preflightSeq
     rt.selectedProjectId = projectId || null
+    rt.selectedProjectNumber = null
+    rt.selectedProjectName = null
     rt.inlineFeedback = null
+    if (!projectId) {
+      rt.preflight = {
+        state: 'idle',
+        projectId: '',
+        authMode: rt.secretsProtection === 'os-keyring' ? 'sa-key' : 'keyless',
+        summary: 'Select a bot and Google Cloud project to check readiness.'
+      }
+      return commitLive(rt)
+    }
     rt.secretsProtection = (await detectSecretsProtection(orca)).status
     const res = await rt.gcloud.runProjectPreflight({
       projectId,
       account: rt.account,
       secretsProtection: rt.secretsProtection
     })
-    rt.preflight = res.preflight
+    if (seq !== rt.preflightSeq || rt.selectedProjectId !== projectId) {
+      return buildLiveUiSnapshot(rt)
+    }
+    rt.preflight = { ...res.preflight, projectId }
     rt.selectedProjectNumber = res.projectNumber
     rt.selectedProjectName = res.projectName
     rt.selectedMarkupSyntax = res.markupSyntax
@@ -973,20 +1137,46 @@ export default function activate(orca: OrcaWorkerApi): void {
               status: 'pending'
             }
           ],
-          propagationHint: 'Waiting for Google permissions (~1 min) · safe to switch tabs'
+          propagationHint: 'Waiting for Google permissions (~1 min) · Setup continues in the background'
         },
         inlineFeedback: null
       })
     }
 
     const rt = await ensureLiveRuntime(orca)
+    const requestedProjectId = input.projectId.trim()
+    if (
+      !requestedProjectId ||
+      requestedProjectId !== rt.selectedProjectId ||
+      (rt.preflight.projectId && rt.preflight.projectId !== requestedProjectId)
+    ) {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Project selection changed. Check the selected project before continuing.'
+      }
+      return commitLive(rt)
+    }
+    if (!input.useExistingApp && rt.preflight.state !== 'ready') {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Check project readiness before provisioning.'
+      }
+      return commitLive(rt)
+    }
+    if (input.useExistingApp && rt.preflight.state !== 'collision') {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'No existing Chat app was verified for this project.'
+      }
+      return commitLive(rt)
+    }
     rt.selectedBotId = input.botId
-    rt.selectedProjectId = input.projectId
+    rt.selectedProjectId = requestedProjectId
     rt.inlineFeedback = null
     const authMode: AuthMode = input.authMode ?? rt.preflight.authMode
     const projectNumber =
       rt.selectedProjectNumber ??
-      rt.projects.find((p) => p.id === input.projectId)?.number ??
+      rt.projects.find((p) => p.id === requestedProjectId)?.number ??
       ''
 
     if (input.useExistingApp && rt.preflight.existingApp) {
@@ -1052,88 +1242,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return commitLive(rt)
     }
 
-    const jobId = `job-prov-${nowMs()}`
-    await rt.store.update((s) => {
-      s.provisionJob = {
-        jobId,
-        status: 'running',
-        percent: 5,
-        stages: [
-          { id: 'apis', label: 'Enable Google APIs', status: 'running' },
-          { id: 'pubsub', label: 'Create Pub/Sub stream', status: 'pending' },
-          { id: 'chat-app', label: 'Configure Chat app', status: 'pending' },
-          {
-            id: 'auth',
-            label: authMode === 'keyless' ? 'Bind keyless identity' : 'Save Keychain credential',
-            status: 'pending'
-          }
-        ]
-      }
+    return launchLiveProvision(rt, {
+      botId: input.botId,
+      projectId: requestedProjectId,
+      authMode,
+      projectNumber
     })
-
-    // Run provisioning in background so panel request returns immediately.
-    void rt.provisioner
-      .run({
-        jobId,
-        projectId: input.projectId,
-        projectNumber,
-        displayName: 'Orca Helper',
-        account: rt.account,
-        authMode,
-        secretsProtection: rt.secretsProtection,
-        secrets: orca.secrets,
-        onProgress: (job) => {
-          void rt.store
-            .update((s) => {
-              s.provisionJob = job
-            })
-            .then(() => commitLive(rt))
-            .catch(() => {})
-        }
-      })
-      .then(async (result) => {
-        const conn: StoredConnection = {
-          id: result.connectionId,
-          appDisplayName: result.appDisplayName,
-          projectId: result.projectId,
-          projectNumber: result.projectNumber,
-          topic: result.topic,
-          subscription: result.subscription,
-          authMode: result.authMode,
-          markupSyntax: result.markupSyntax,
-          runtimeSaEmail: result.runtimeSaEmail,
-          operatorAccount: rt.account,
-          ...(result.keyId ? { keyId: result.keyId, keyOwnedByPlugin: result.keyOwnedByPlugin } : {}),
-          hostMachineLabel: 'this Mac',
-          desiredState: 'paused',
-          lastPullAt: null,
-          lastEventAt: null,
-          totalTurnsCompleted: 0,
-          proactiveReady: true
-        }
-        await rt.store.update((s) => {
-          s.connection = conn
-          if (!result.needsConsole) s.provisionJob = null
-        })
-        rt.tokenProviders.delete(conn.id)
-        rt.engine.invalidateTransport(conn.id)
-        if (!result.needsConsole) {
-          rt.pairing.start({ connectionId: conn.id, mode: 'dm', targetBotId: input.botId })
-          void rt.engine.startForConnection(conn).catch((err) => {
-            orca.log(`pairing listener start warning: ${err instanceof Error ? err.message : String(err)}`)
-          })
-        }
-        await commitLive(rt)
-      })
-      .catch((err) => {
-        rt.inlineFeedback = {
-          tone: 'danger',
-          text: err instanceof Error ? err.message : String(err)
-        }
-        void commitLive(rt)
-      })
-
-    return commitLive(rt)
   })
 
   orca.panels.handle('ui.cancelProvision', async () => {
@@ -1174,25 +1288,81 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     const rt = await ensureLiveRuntime(orca)
-    if (rt.selectedBotId && rt.selectedProjectId) {
-      rt.inlineFeedback = { tone: 'neutral', text: 'Click Connect Google Chat to retry.' }
+    const projectId = rt.selectedProjectId?.trim() ?? ''
+    const projectNumber =
+      rt.selectedProjectNumber ??
+      rt.projects.find((p) => p.id === projectId)?.number ??
+      ''
+    if (
+      !rt.selectedBotId ||
+      !projectId ||
+      !rt.account ||
+      !projectNumber ||
+      rt.preflight.state !== 'ready' ||
+      (rt.preflight.projectId && rt.preflight.projectId !== projectId)
+    ) {
+      await rt.store.update((s) => {
+        s.provisionJob = null
+      })
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Returned to setup. Check the selected bot and project before retrying.'
+      }
+      return commitLive(rt)
     }
-    return commitLive(rt)
+    rt.inlineFeedback = null
+    return launchLiveProvision(rt, {
+      botId: rt.selectedBotId,
+      projectId,
+      authMode: rt.preflight.authMode,
+      projectNumber
+    })
   })
 
   orca.panels.handle('ui.startPairing', async (input) => {
     if (await isScenarioMode(orca)) {
       const cur = await readUiSnapshot(orca)
+      if (isHimmesUnresolved(cur.importState)) {
+        return commitPreviewSnapshot(orca, {
+          ...cur,
+          inlineFeedback: {
+            tone: 'warning',
+            text: 'Resolve the paused himmes import in Connection settings first.'
+          }
+        })
+      }
       const targetBotId = input.botId ?? cur.selectedBotId ?? cur.bots[0]?.id ?? 'bot-helper'
+      const targetRoute =
+        input.intent === 'add-person'
+          ? cur.routes.find((r) => r.id === input.targetRouteId && r.botId === targetBotId && r.mode === 'space')
+          : undefined
+      if (input.intent === 'add-person' && !targetRoute) {
+        return commitPreviewSnapshot(orca, {
+          ...cur,
+          inlineFeedback: {
+            tone: 'warning',
+            text: 'Pair a Space with this bot first before adding an allowed person.'
+          }
+        })
+      }
       return commitPreviewSnapshot(orca, {
         ...cur,
         status: 'pairing',
         setupStep: 3,
+        provisionJob: null,
         selectedBotId: targetBotId,
         pairing: {
           jobId: `job-pair-${nowMs()}`,
-          mode: input.mode,
+          mode: input.intent === 'add-person' ? 'space' : input.mode,
           targetBotId,
+          ...(input.intent ? { intent: input.intent } : {}),
+          ...(targetRoute
+            ? {
+                targetRouteId: targetRoute.id,
+                targetSpaceName: targetRoute.spaceName,
+                targetSpaceLabel: targetRoute.spaceLabel
+              }
+            : {}),
           code: nextPreviewPairingCode(),
           status: 'listening',
           expiresAt: nowMs() + 90_000,
@@ -1204,13 +1374,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const rt = await ensureLiveRuntime(orca)
     const st = await rt.store.load()
+    if (isHimmesUnresolved(st.importState)) {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Resolve the paused himmes import in Connection settings first.'
+      }
+      return commitLive(rt)
+    }
     if (!st.connection) {
       rt.inlineFeedback = { tone: 'warning', text: 'Configure a Google Chat connection first.' }
       return commitLive(rt)
     }
     const targetBotId = input.botId ?? rt.selectedBotId ?? rt.bots[0]?.id ?? ''
+    const targetRoute =
+      input.intent === 'add-person'
+        ? st.routes.find((r) => r.id === input.targetRouteId && r.botId === targetBotId && r.mode === 'space')
+        : undefined
+    if (input.intent === 'add-person' && !targetRoute) {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Pair a Space with this bot first before adding an allowed person.'
+      }
+      return commitLive(rt)
+    }
+    if (st.provisionJob?.status === 'needs-console') {
+      await rt.store.update((s) => {
+        s.provisionJob = null
+      })
+    }
     rt.selectedBotId = targetBotId || null
-    rt.pairing.start({ connectionId: st.connection.id, mode: input.mode, targetBotId })
+    rt.inlineFeedback = null
+    rt.pairing.start({
+      connectionId: st.connection.id,
+      mode: input.intent === 'add-person' ? 'space' : input.mode,
+      targetBotId,
+      ...(input.intent ? { intent: input.intent } : {}),
+      ...(targetRoute
+        ? {
+            targetRouteId: targetRoute.id,
+            targetSpaceName: targetRoute.spaceName,
+            targetSpaceLabel: targetRoute.spaceLabel
+          }
+        : {})
+    })
     void rt.engine.startForConnection(st.connection).catch((err) => {
       orca.log(`pairing listener warning: ${err instanceof Error ? err.message : String(err)}`)
     })
@@ -1245,6 +1451,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (await isScenarioMode(orca)) {
       const cur = await readUiSnapshot(orca)
       if (!cur.pairing) return cur
+      if (input.approve && isHimmesUnresolved(cur.importState)) {
+        return commitPreviewSnapshot(orca, {
+          ...cur,
+          inlineFeedback: {
+            tone: 'warning',
+            text: 'Resolve the paused himmes import in Connection settings first.'
+          }
+        })
+      }
       if (!input.approve || !cur.pairing.candidate) {
         return commitPreviewSnapshot(orca, {
           ...cur,
@@ -1260,6 +1475,62 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
       const cand = cur.pairing.candidate
+      if (cur.pairing.intent === 'add-person') {
+        const targetRoute = cur.routes.find(
+          (r) =>
+            (cur.pairing?.targetRouteId ? r.id === cur.pairing.targetRouteId : r.spaceName === cand.spaceName) &&
+            r.botId === cur.pairing?.targetBotId &&
+            r.mode === 'space'
+        )
+        if (!targetRoute || cand.spaceType !== 'SPACE' || cand.spaceName !== targetRoute.spaceName) {
+          return commitPreviewSnapshot(orca, {
+            ...cur,
+            pairing: {
+              ...cur.pairing,
+              error: `Code was sent from ${cand.spaceLabel} instead of ${targetRoute?.spaceLabel ?? 'the selected Space'}. Existing access was kept unchanged.`
+            },
+            inlineFeedback: {
+              tone: 'danger',
+              text: 'Destination mismatch. Existing Space access was kept unchanged.'
+            }
+          })
+        }
+        const alreadyListed = targetRoute.allowedUsers.some((u) => u.id === cand.senderId)
+        const updatedRoutes = cur.routes.map((r) =>
+          r.id === targetRoute.id && !alreadyListed
+            ? {
+                ...r,
+                allowedUsers: [
+                  ...r.allowedUsers,
+                  {
+                    id: cand.senderId,
+                    name: cand.senderName,
+                    email: cand.senderEmail,
+                    isOwner: resolvePairingIsOwner(
+                      cur.routes,
+                      cur.gcloudSignedInAccount,
+                      cand.senderId,
+                      cand.senderEmail
+                    )
+                  }
+                ]
+              }
+            : r
+        )
+        return commitPreviewSnapshot(orca, {
+          ...cur,
+          status: cur.connection?.desiredState === 'paused' ? 'paused' : 'connected',
+          setupStep: 3,
+          pairing: null,
+          routes: updatedRoutes,
+          inlineFeedback: {
+            tone: 'success',
+            text: alreadyListed
+              ? `${cand.senderName} already has access to ${targetRoute.spaceLabel}`
+              : `Added ${cand.senderName} to ${targetRoute.spaceLabel}`
+          }
+        })
+      }
       const bot = cur.bots.find((b) => b.id === cur.pairing?.targetBotId) ?? cur.bots[0]
       const newRoute: RouteRecord = {
         id: `route-${nowMs()}`,
@@ -1296,6 +1567,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         connection: cur.connection
           ? {
               ...cur.connection,
+              desiredState: 'running',
               lastPullAt: nowMs(),
               lastEventAt: nowMs(),
               capabilities: { ...cur.connection.capabilities, replies: 'active' }
@@ -1309,8 +1581,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const rt = await ensureLiveRuntime(orca)
     const st = await rt.store.load()
     if (!st.connection) return commitLive(rt)
+    if (input.approve && isHimmesUnresolved(st.importState)) {
+      rt.inlineFeedback = {
+        tone: 'warning',
+        text: 'Resolve the paused himmes import in Connection settings first.'
+      }
+      return commitLive(rt)
+    }
     if (input.approve) {
-      const pendingTargetBotId = rt.pairing.getState()?.targetBotId
+      const pending = rt.pairing.getState()
+      const pendingTargetBotId = pending?.targetBotId
       if (pendingTargetBotId && !rt.bots.some((b) => b.id === pendingTargetBotId)) {
         rt.pairing.cancel()
         rt.inlineFeedback = {
@@ -1318,6 +1598,25 @@ export default function activate(orca: OrcaWorkerApi): void {
           text: 'Selected bot is no longer available. Refresh bots and pair again.'
         }
         return commitLive(rt)
+      }
+      if (pending?.intent === 'add-person' && pending.candidate) {
+        const targetRoute = st.routes.find(
+          (r) =>
+            (pending.targetRouteId ? r.id === pending.targetRouteId : r.spaceName === pending.candidate!.spaceName) &&
+            r.botId === pending.targetBotId &&
+            r.mode === 'space'
+        )
+        if (
+          !targetRoute ||
+          pending.candidate.spaceType !== 'SPACE' ||
+          pending.candidate.spaceName !== targetRoute.spaceName
+        ) {
+          rt.inlineFeedback = {
+            tone: 'danger',
+            text: `Code came from ${pending.candidate.spaceLabel} instead of ${targetRoute?.spaceLabel ?? 'the selected Space'}. Existing access was kept unchanged.`
+          }
+          return commitLive(rt)
+        }
       }
     }
     const res = await rt.pairing.confirm(input.approve, st.connection.appDisplayName)
@@ -1334,6 +1633,50 @@ export default function activate(orca: OrcaWorkerApi): void {
         tone: 'danger',
         text: 'Selected bot is no longer available. Refresh bots and pair again.'
       }
+      return commitLive(rt)
+    }
+    if (res.intent === 'add-person') {
+      let outcomeMsg = ''
+      let matched = true
+      await rt.store.update((s) => {
+        const targetRoute = s.routes.find(
+          (r) =>
+            (res.targetRouteId ? r.id === res.targetRouteId : r.spaceName === res.candidate.spaceName) &&
+            r.botId === res.targetBotId &&
+            r.mode === 'space'
+        )
+        if (
+          !targetRoute ||
+          res.candidate.spaceType !== 'SPACE' ||
+          res.candidate.spaceName !== targetRoute.spaceName
+        ) {
+          matched = false
+          return
+        }
+        const alreadyListed = targetRoute.allowedUsers.some((u) => u.id === res.candidate.senderId)
+        if (!alreadyListed) {
+          targetRoute.allowedUsers.push({
+            id: res.candidate.senderId,
+            name: res.candidate.senderName,
+            email: res.candidate.senderEmail,
+            isOwner: resolvePairingIsOwner(
+              s.routes,
+              s.connection?.operatorAccount ?? rt.account,
+              res.candidate.senderId,
+              res.candidate.senderEmail
+            )
+          })
+          outcomeMsg = `Added ${res.candidate.senderName} to ${targetRoute.spaceLabel}`
+        } else {
+          outcomeMsg = `${res.candidate.senderName} already has access to ${targetRoute.spaceLabel}`
+        }
+      })
+      rt.inlineFeedback = matched
+        ? { tone: 'success', text: outcomeMsg }
+        : {
+            tone: 'danger',
+            text: 'Destination mismatch. Existing Space access was kept unchanged.'
+          }
       return commitLive(rt)
     }
     const route: StoredRoute = {
@@ -1410,6 +1753,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         connection: cur.connection
           ? {
               ...cur.connection,
+              desiredState: input.active ? 'running' : 'paused',
               capabilities: {
                 ...cur.connection.capabilities,
                 replies: input.active ? 'active' : 'paused'
@@ -1626,7 +1970,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (await isScenarioMode(orca)) {
       const cur = await readUiSnapshot(orca)
       const bot = cur.bots.find((b) => b.id === input.botId)
-      if (!bot) return cur
+      if (!bot) {
+        return commitPreviewSnapshot(orca, {
+          ...cur,
+          inlineFeedback: { tone: 'danger', text: 'Target bot is no longer available.' }
+        })
+      }
       return commitPreviewSnapshot(orca, {
         ...cur,
         routes: cur.routes.map((r) =>
@@ -1646,7 +1995,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const rt = await ensureLiveRuntime(orca)
     const bot = rt.bots.find((b) => b.id === input.botId)
-    if (!bot) return commitLive(rt)
+    if (!bot) {
+      rt.inlineFeedback = { tone: 'danger', text: 'Target bot is no longer available.' }
+      return commitLive(rt)
+    }
     await rt.store.update((s) => {
       const r = s.routes.find((item) => item.id === input.routeId)
       if (!r) return
@@ -1981,12 +2333,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         cachedNotice = 'Listener setup is not complete yet.'
         return cachedNotice
       }
-      const nextActive = cur.status !== 'connected'
+      const currentlyRunning = cur.connection.desiredState
+        ? cur.connection.desiredState === 'running'
+        : cur.status === 'connected' || cur.status === 'reconnecting'
+      const nextActive = !currentlyRunning
+      if (nextActive && isHimmesUnresolved(cur.importState)) {
+        cachedNotice = 'Resolve the paused himmes import in Connection settings first.'
+        return cachedNotice
+      }
       const next = await commitPreviewSnapshot(orca, {
         ...cur,
         status: nextActive ? 'connected' : 'paused',
         connection: {
           ...cur.connection,
+          desiredState: nextActive ? 'running' : 'paused',
           capabilities: {
             ...cur.connection.capabilities,
             replies: nextActive ? 'active' : 'paused'
@@ -2003,6 +2363,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       return cachedNotice
     }
     const nextActive = st.connection.desiredState !== 'running'
+    if (nextActive && isHimmesUnresolved(st.importState)) {
+      cachedNotice = 'Resolve the paused himmes import in Connection settings first.'
+      return cachedNotice
+    }
     await rt.store.update((s) => {
       if (s.connection) s.connection.desiredState = nextActive ? 'running' : 'paused'
     })
@@ -2040,12 +2404,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const rt = await ensureLiveRuntime(orca)
       const st = await rt.store.load()
+      if (live !== rt) return
       await updateStatusBarForUi(orca, computeListenerStatus(st, false, null))
       await refreshDiscovery(rt)
-      if (st.connection && st.connection.desiredState === 'running') {
+      if (live !== rt) return
+      if (st.connection && st.connection.desiredState === 'running' && !isHimmesUnresolved(st.importState)) {
         await rt.engine.startForConnection(st.connection).catch((err) => {
           orca.log(`auto-resume failed: ${err instanceof Error ? err.message : String(err)}`)
         })
+        if (live !== rt) return
         rt.outbox.start()
       }
       await commitLive(rt)

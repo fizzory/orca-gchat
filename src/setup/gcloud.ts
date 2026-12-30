@@ -1388,7 +1388,7 @@ export class ProvisioningManager {
 
       // Stage 2: Verify add-on publisher, create topic + pull sub, bind publisher.
       setStage('pubsub', 'running')
-      emit({ percent: 35, propagationHint: 'Waiting for Google permissions (~15s) · safe to switch tabs' })
+      emit({ percent: 35, propagationHint: 'Waiting for Google permissions (~15s) · Setup continues in the background' })
       const publisherEmail = await this.gcloud.getAddonPublisherEmail(
         params.projectId,
         params.projectNumber,
@@ -1443,7 +1443,7 @@ export class ProvisioningManager {
         percent: 82,
         propagationHint:
           finalAuthMode === 'keyless'
-            ? 'Waiting for Google permissions (~1 min) · safe to switch tabs'
+            ? 'Waiting for Google permissions (~1 min) · Setup continues in the background'
             : undefined
       })
       runtimeSaEmail = await this.gcloud.ensureRuntimeServiceAccount(

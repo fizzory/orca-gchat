@@ -499,3 +499,368 @@ test('worker live ui.removeRoute and ui.reassignRouteBot invalidate stale cards 
 
   await worker.deactivate()
 })
+
+test('worker refreshDiscovery resolves local bot avatars from HOME fixture and derives ThreadSummary.botId', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gchat-avatar-test-'))
+  try {
+    const botDir = path.join(tmpHome, '.orca', 'bots', 'helper')
+    const assetsDir = path.join(tmpHome, 'orca', 'app.asar.unpacked', 'out', 'renderer', 'assets')
+    fs.mkdirSync(botDir, { recursive: true })
+    fs.mkdirSync(assetsDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(botDir, 'bot.json'),
+      JSON.stringify({ id: 'b-local', avatar: 'mascot:A1', avatarColor: '#c9b8e8' })
+    )
+    fs.writeFileSync(
+      path.join(assetsDir, 'A1-test123.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>'
+    )
+    const fakeOrcaBin = path.join(tmpHome, 'orca', 'bin', 'orca')
+    fs.mkdirSync(path.dirname(fakeOrcaBin), { recursive: true })
+    fs.writeFileSync(fakeOrcaBin, '')
+
+    main.setRuntimeDepsForTest({
+      now: () => 1798555000000,
+      env: () => ({ HOME: tmpHome, PATH: '' }),
+      platform: () => 'darwin',
+      loadChildProcess: async () => ({
+        exists: (p) => p === fakeOrcaBin,
+        execFile: async (_bin, args) => {
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return {
+              ok: true,
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  bots: [
+                    { id: 'b-local', name: 'Helper Bot', agent: 'codex', paused: false, specialty: 'Docs' },
+                    {
+                      id: 'b-remote',
+                      name: 'Ops Bot',
+                      agent: 'codex',
+                      paused: false,
+                      server: { name: 'remote-ops-host', on: 'remote-ops-host' }
+                    }
+                  ],
+                  unreachable: []
+                }
+              })
+            }
+          }
+          return { ok: true, exitCode: 0, stderr: '', stdout: '{}' }
+        }
+      })
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      settings: { orcaBinPath: fakeOrcaBin },
+      storage: {
+        'gchat.state.v1': {
+          version: 1,
+          connection: null,
+          routes: [
+            {
+              id: 'r-ops',
+              connectionId: 'c1',
+              mode: 'space',
+              spaceName: 'spaces/AAQA_ops9',
+              spaceLabel: '#ops-alerts',
+              botId: 'b-remote',
+              botName: 'Ops Bot',
+              environment: 'remote-ops-host',
+              hostLabel: 'remote-ops-host',
+              hostOnline: true,
+              allowedUsers: []
+            }
+          ],
+          threads: {
+            t1: {
+              key: 't1',
+              connectionId: 'c1',
+              routeId: 'r-ops',
+              spaceName: 'spaces/AAQA_ops9',
+              threadName: 'spaces/AAQA_ops9/threads/T1',
+              chatId: 'chat-1',
+              title: 'Replica lag',
+              botName: 'Old Name',
+              routeLabel: '#ops-alerts',
+              updatedAt: 1798555000000
+            }
+          },
+          dmGenerations: {},
+          pendingCards: {},
+          dedupJournal: {},
+          outboxWatermarks: {},
+          importState: null,
+          provisionJob: null
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const snap = await worker.request('ui.refreshDiscovery')
+    const localBot = snap.bots.find((b) => b.id === 'b-local')
+    const remoteBot = snap.bots.find((b) => b.id === 'b-remote')
+    assert.equal(localBot?.specialty, 'Docs')
+    assert.equal(localBot?.avatar?.kind, 'image')
+    if (localBot?.avatar?.kind === 'image') {
+      assert.equal(localBot.avatar.source, 'mascot')
+      assert.equal(localBot.avatar.backgroundColor, '#c9b8e8')
+    }
+    assert.equal(remoteBot?.avatar?.kind, 'initials')
+    assert.equal(snap.threads[0]?.botId, 'b-remote')
+    await worker.deactivate()
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('worker ui.snapshot in scenario mode includes synthetic avatars and botId without touching FS', async () => {
+  main.setRuntimeDepsForTest({
+    loadChildProcess: async () => {
+      throw new Error('should not spawn subprocess in scenario mode')
+    },
+    env: () => {
+      throw new Error('should not read env/HOME in scenario mode')
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    storage: { 'ui.scenario': 'connected' }
+  })
+  const worker = await mountWorker(main, { host })
+  const snap = await worker.request('ui.snapshot')
+  assert.equal(snap.bots.find((b) => b.id === 'bot-helper')?.avatar?.kind, 'image')
+  assert.equal(snap.bots.find((b) => b.id === 'bot-ops')?.avatar?.kind, 'initials')
+  assert.equal(snap.threads.find((t) => t.id === 'thr-1')?.botId, 'bot-ops')
+  assert.equal(snap.threads.find((t) => t.id === 'thr-2')?.botId, 'bot-helper')
+  assert.equal(snap.threads.find((t) => t.id === 'thr-2')?.routeLabel, 'Direct message · Alex Rivera')
+  await worker.deactivate()
+})
+
+test('worker gates pairing and command resume while himmes import is unresolved (CODEX-01)', async () => {
+  main.setRuntimeDepsForTest({ now: () => 1798448000000 })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('ui.loadScenario', { scenario: 'import-himmes-paused' })
+    const blockedStart = await worker.request('ui.startPairing', { mode: 'space', botId: 'bot-ops' })
+    assert.equal(blockedStart.pairing, null)
+    assert.equal(blockedStart.inlineFeedback?.tone, 'warning')
+    assert.ok(blockedStart.inlineFeedback?.text.includes('himmes'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker add-person merges into existing Space route without replacing access and rejects mismatch (CODEX-02)', async () => {
+  main.setRuntimeDepsForTest({ now: () => 1798448000000 })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = await worker.request('ui.loadScenario', { scenario: 'connected' })
+    const opsRoute = base.routes.find((r) => r.id === 'route-ops-alerts')!
+    assert.equal(opsRoute.allowedUsers.length, 2)
+
+    const started = await worker.request('ui.startPairing', {
+      mode: 'space',
+      botId: 'bot-ops',
+      intent: 'add-person',
+      targetRouteId: opsRoute.id
+    })
+    assert.equal(started.pairing?.intent, 'add-person')
+    assert.equal(started.pairing?.targetRouteId, opsRoute.id)
+    assert.equal(started.pairing?.targetSpaceName, opsRoute.spaceName)
+
+    const bad = await worker.request('ui.startPairing', {
+      mode: 'space',
+      botId: 'bot-helper',
+      intent: 'add-person',
+      targetRouteId: 'route-dm-owner'
+    })
+    assert.equal(bad.inlineFeedback?.tone, 'warning')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker buildLiveUiSnapshot omits duplicate-name botId fallback, deduplicates Space aliases, and caps 50 per bot (CODEX-12, CODEX-23, CODEX-24)', async () => {
+  main.setRuntimeDepsForTest({
+    now: () => 1798555000000,
+    loadChildProcess: async () => ({
+      exists: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca',
+      execFile: async (_bin, args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            ok: true,
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                bots: [
+                  { id: 'b1', name: 'Helper', agent: 'codex', paused: false },
+                  { id: 'b2', name: 'Helper', agent: 'codex', paused: false }
+                ],
+                unreachable: []
+              }
+            })
+          }
+        }
+        return { ok: true, exitCode: 0, stderr: '', stdout: '{}' }
+      }
+    })
+  })
+  const baseNow = 1798555000000
+  const threads: Record<string, unknown> = {
+    'alias-1': {
+      key: 'alias-1',
+      connectionId: 'c1',
+      routeId: 'r1',
+      spaceName: 'spaces/S1',
+      threadName: 'spaces/S1/threads/T1',
+      chatId: 'ch-1',
+      title: 'Old alias',
+      botName: 'Helper',
+      routeLabel: 'Old',
+      updatedAt: baseNow - 500_000
+    },
+    'alias-2': {
+      key: 'alias-2',
+      connectionId: 'c1',
+      routeId: 'r1',
+      spaceName: 'spaces/S1',
+      threadName: 'spaces/S1/threads/T1',
+      chatId: 'ch-1',
+      title: 'New alias',
+      botName: 'Helper',
+      routeLabel: 'Old',
+      updatedAt: baseNow - 400_000
+    },
+    'legacy-ambig': {
+      key: 'legacy-ambig',
+      connectionId: 'c1',
+      routeId: 'missing-route',
+      spaceName: 'spaces/X',
+      threadName: '',
+      chatId: 'ch-x',
+      title: 'Ambiguous legacy',
+      botName: 'Helper',
+      routeLabel: 'DM',
+      updatedAt: baseNow - 300_000
+    }
+  }
+  for (let i = 0; i < 55; i++) {
+    threads[`b1-thr-${i}`] = {
+      key: `b1-thr-${i}`,
+      connectionId: 'c1',
+      routeId: 'r1',
+      spaceName: 'spaces/S1',
+      threadName: `spaces/S1/threads/EXTRA_${i}`,
+      chatId: `ch-e-${i}`,
+      title: `Extra ${i}`,
+      botName: 'Helper',
+      routeLabel: 'Old',
+      updatedAt: baseNow - 10_000 - i * 1000
+    }
+  }
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    storage: {
+      'gchat.state.v1': {
+        version: 1,
+        connection: {
+          id: 'c1',
+          appDisplayName: '@Orca',
+          projectId: 'p1',
+          projectNumber: '1',
+          topic: 't',
+          subscription: 's',
+          authMode: 'keyless',
+          markupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+          runtimeSaEmail: 'sa@p1',
+          operatorAccount: null,
+          hostMachineLabel: 'this Mac',
+          desiredState: 'running',
+          lastPullAt: null,
+          lastEventAt: null,
+          totalTurnsCompleted: 0,
+          proactiveReady: true
+        },
+        routes: [
+          {
+            id: 'r1',
+            connectionId: 'c1',
+            mode: 'space',
+            spaceName: 'spaces/S1',
+            spaceLabel: '#fresh-label',
+            botId: 'b1',
+            botName: 'Helper',
+            environment: null,
+            hostLabel: 'Old Host',
+            hostOnline: false,
+            allowedUsers: []
+          },
+          {
+            id: 'r2',
+            connectionId: 'c1',
+            mode: 'dm',
+            spaceName: 'spaces/DM2',
+            spaceLabel: 'DM · Alex',
+            botId: 'b2',
+            botName: 'Helper',
+            environment: null,
+            hostLabel: 'Local',
+            hostOnline: true,
+            allowedUsers: []
+          }
+        ],
+        threads: {
+          ...threads,
+          'b2-dm': {
+            key: 'b2-dm',
+            connectionId: 'c1',
+            routeId: 'r2',
+            spaceName: 'spaces/DM2',
+            threadName: '',
+            chatId: 'ch-b2',
+            title: 'B2 thread',
+            botName: 'Helper',
+            routeLabel: 'Direct message',
+            updatedAt: baseNow - 600_000
+          }
+        },
+        dmGenerations: {},
+        pendingCards: {},
+        dedupJournal: {},
+        outboxWatermarks: {},
+        importState: null,
+        provisionJob: null
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const snap = await worker.request('ui.refreshDiscovery')
+    const r1 = snap.routes.find((r) => r.id === 'r1')!
+    assert.equal(r1.hostOnline, true)
+    assert.equal(r1.hostLabel, 'Local')
+    assert.equal(snap.connection?.desiredState, 'running')
+    assert.equal(snap.threads.find((t) => t.id === 'legacy-ambig')?.botId, undefined)
+    assert.equal(snap.threads.filter((t) => t.botId === 'b1').length, 50)
+    const b2Thr = snap.threads.find((t) => t.id === 'b2-dm')!
+    assert.equal(b2Thr.botId, 'b2')
+    assert.equal(b2Thr.routeLabel, 'DM · Alex')
+  } finally {
+    await worker.deactivate()
+  }
+})
