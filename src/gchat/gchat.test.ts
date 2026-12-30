@@ -3,12 +3,18 @@ import { generateKeyPairSync } from 'node:crypto'
 import { assert, test } from 'orca/testing'
 import {
   AuthError,
+  fetchWithTimeout,
   GCHAT_SCOPE,
+  isContextAwareAccessText,
+  isReauthErrorText,
+  isScopeErrorText,
   KeylessImpersonationTokenProvider,
+  parseGoogleApiErrorReason,
   PUBSUB_SCOPE,
   SaKeyTokenProvider,
   validateServiceAccountKeyJson
 } from './auth'
+import { GcloudClient } from '../setup/gcloud'
 import {
   buildInteractiveQuestionCard,
   buildLockedCard,
@@ -18,7 +24,7 @@ import {
 import { chunkTextForGoogleChat, MAX_GCHAT_TEXT_BYTES } from './chunker'
 import { normalizeChatEvent } from './events'
 import { formatForGoogleChat } from './markdown'
-import { PubSubClient, PubSubPullLoop } from './pubsub'
+import { PubSubClient, PubSubHttpError, PubSubPullLoop } from './pubsub'
 import { GoogleChatRestTransport } from './transport'
 
 function makeTestSaKey(tokenUri = 'https://oauth2.googleapis.com/token') {
@@ -497,4 +503,293 @@ test('transport P2: paces 429 retry with Retry-After: 0 through SpaceWritePacer'
   assert.equal(callTimes.length, 2)
   assert.equal(callTimes[0], 10_000)
   assert.equal(callTimes[1], 11_050)
+})
+
+test('GCP-03: keyless provider wired to real GcloudClient classifies expired session as reauth_required via structured code', async () => {
+  const gcloud = new GcloudClient({
+    getGcloudBin: async () => '/usr/local/bin/gcloud',
+    exec: {
+      exists: () => true,
+      execFile: async (_bin, args) => {
+        if (args[0] === 'auth' && args[1] === 'print-access-token') {
+          return {
+            ok: false,
+            exitCode: 1,
+            stdout: '',
+            stderr: 'ERROR: (gcloud.auth.print-access-token) There was a problem reauthenticating: reauth is required.'
+          }
+        }
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      }
+    }
+  })
+
+  const provider = new KeylessImpersonationTokenProvider({
+    serviceAccountEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com',
+    projectId: 'example-gchat-project',
+    getOperatorAccessToken: (signal) => gcloud.getOperatorAccessToken('operator@example.com', signal)
+  })
+
+  let caught: AuthError | null = null
+  try {
+    await provider.getAccessToken(PUBSUB_SCOPE)
+  } catch (err) {
+    caught = err as AuthError
+  }
+  assert.ok(caught instanceof AuthError)
+  assert.equal(caught?.code, 'reauth_required')
+
+  // Structured code='reauth_required' must win even when message text contains no reauth keywords.
+  const structuredOnly = new KeylessImpersonationTokenProvider({
+    serviceAccountEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com',
+    projectId: 'example-gchat-project',
+    getOperatorAccessToken: async () => {
+      const err = new Error('neutral message without keywords') as Error & { code: string }
+      err.code = 'reauth_required'
+      throw err
+    }
+  })
+  let structuredCaught: AuthError | null = null
+  try {
+    await structuredOnly.getAccessToken(GCHAT_SCOPE)
+  } catch (err) {
+    structuredCaught = err as AuthError
+  }
+  assert.ok(structuredCaught instanceof AuthError)
+  assert.equal(structuredCaught?.code, 'reauth_required')
+})
+
+test('GCP-25, GCP-39 & GCP-44: Audit §6 reauth table, JWT iat backdate + clock hint, keyless 403 reasons, and detached concurrent abort', async () => {
+  // Full Audit §6 isReauthErrorText table.
+  const shouldBeReauth = [
+    'Reauthentication required.',
+    'Reauthentication failed. cannot prompt during non-interactive execution.',
+    'invalid_grant: Bad Request',
+    'invalid_grant: reauth related error (invalid_rapt)',
+    'reauth related error (invalid_rapt)',
+    'Token has been expired or revoked.',
+    'There was a problem reauthenticating… reauth is required. Please retry your command or run: $ gcloud auth login',
+    'Request had invalid authentication credentials. Expected OAuth 2 access token.',
+    'UNAUTHENTICATED: missing credentials',
+    'Request had insufficient authentication scopes.',
+    'ERROR: account [a@example.com] does not have any valid credentials',
+    'Google Cloud session expired. Sign in again to continue.'
+  ]
+  for (const text of shouldBeReauth) {
+    assert.equal(isReauthErrorText(text), true, `Expected reauth=true for: ${text}`)
+  }
+
+  const shouldNotBeReauth = [
+    'Access was blocked by Context Aware Access',
+    'Denied by context-aware access policy',
+    'Please run: $ gcloud auth login --cred-file=/tmp/creds.json',
+    'Please run: gcloud auth activate-service-account --key-file=key.json',
+    'HTTP 503 Service Unavailable'
+  ]
+  for (const text of shouldNotBeReauth) {
+    assert.equal(isReauthErrorText(text), false, `Expected reauth=false for: ${text}`)
+  }
+
+  assert.equal(isContextAwareAccessText('Access was blocked by Context Aware Access'), true)
+  assert.equal(isContextAwareAccessText('context-aware access policy'), true)
+  assert.equal(isScopeErrorText('Request had insufficient authentication scopes.'), true)
+  assert.equal(
+    parseGoogleApiErrorReason(
+      JSON.stringify({
+        error: {
+          code: 403,
+          details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'USER_PROJECT_DENIED' }]
+        }
+      })
+    ),
+    'USER_PROJECT_DENIED'
+  )
+
+  // GCP-39: SaKeyTokenProvider backdates iat by 30s (keeping exp - iat === 3600) and appends clock hint on invalid_grant.
+  const key = validateServiceAccountKeyJson(makeTestSaKey())
+  const fixedNowMs = 1_700_000_000_000
+  let capturedAssertion = ''
+  const clockHintProvider = new SaKeyTokenProvider({
+    key,
+    now: () => fixedNowMs,
+    fetchImpl: async (_url, init) => {
+      const params = new URLSearchParams(String(init?.body ?? ''))
+      capturedAssertion = params.get('assertion') ?? ''
+      return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid JWT' }), {
+        status: 400
+      })
+    }
+  })
+  let grantErr: AuthError | null = null
+  try {
+    await clockHintProvider.getAccessToken(GCHAT_SCOPE)
+  } catch (err) {
+    grantErr = err as AuthError
+  }
+  assert.equal(grantErr?.code, 'token_exchange_failed')
+  assert.equal(grantErr?.status, 400)
+  assert.ok(grantErr?.message.toLowerCase().includes('system clock'))
+  const [, payloadB64] = capturedAssertion.split('.')
+  const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    iat: number
+    exp: number
+  }
+  const expectedNowSec = Math.floor(fixedNowMs / 1000)
+  assert.equal(claims.iat, expectedNowSec - 30)
+  assert.equal(claims.exp - claims.iat, 3600)
+
+  // GCP-44: Keyless 403 variants parsed from error.details[].reason.
+  const make403Body = (reason: string, message = 'Forbidden') =>
+    JSON.stringify({
+      error: {
+        code: 403,
+        message,
+        details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }]
+      }
+    })
+
+  const variants: Array<{ body: string; expectedCode: string; expectedSubstring: string }> = [
+    {
+      body: make403Body('SERVICE_DISABLED'),
+      expectedCode: 'impersonation_denied',
+      expectedSubstring: 'iamcredentials.googleapis.com'
+    },
+    {
+      body: make403Body('USER_PROJECT_DENIED'),
+      expectedCode: 'impersonation_denied',
+      expectedSubstring: 'serviceusage.services.use'
+    },
+    {
+      body: make403Body('VPC_SERVICE_CONTROLS'),
+      expectedCode: 'impersonation_denied',
+      expectedSubstring: 'VPC Service Controls'
+    },
+    {
+      body: make403Body('ACCESS_TOKEN_SCOPE_INSUFFICIENT'),
+      expectedCode: 'reauth_required',
+      expectedSubstring: 'insufficient authentication scopes'
+    },
+    {
+      body: JSON.stringify({ error: { code: 403, message: 'Access was blocked by Context Aware Access' } }),
+      expectedCode: 'impersonation_denied',
+      expectedSubstring: 'Context-Aware Access'
+    }
+  ]
+
+  for (const v of variants) {
+    const prov = new KeylessImpersonationTokenProvider({
+      serviceAccountEmail: key.client_email,
+      projectId: key.project_id,
+      getOperatorAccessToken: async () => 'op-tok',
+      fetchImpl: async () => new Response(v.body, { status: 403 })
+    })
+    let errCaught: AuthError | null = null
+    try {
+      await prov.getAccessToken(GCHAT_SCOPE)
+    } catch (err) {
+      errCaught = err as AuthError
+    }
+    assert.equal(errCaught?.code, v.expectedCode)
+    assert.ok(
+      errCaught?.message.includes(v.expectedSubstring),
+      `Expected "${v.expectedSubstring}" in "${errCaught?.message}"`
+    )
+  }
+
+  // GCP-39: Detached concurrent in-flight minting — aborting caller 1 does NOT poison caller 2.
+  let resolveFetch!: (res: Response) => void
+  let fetchCount = 0
+  const sharedSa = new SaKeyTokenProvider({
+    key,
+    fetchImpl: async () => {
+      fetchCount += 1
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve
+      })
+    }
+  })
+  const ac1 = new AbortController()
+  const ac2 = new AbortController()
+  const p1 = sharedSa.getAccessToken(PUBSUB_SCOPE, ac1.signal)
+  const p2 = sharedSa.getAccessToken(PUBSUB_SCOPE, ac2.signal)
+  ac1.abort()
+  let abortErr: Error | null = null
+  try {
+    await p1
+  } catch (err) {
+    abortErr = err as Error
+  }
+  assert.equal(abortErr?.name, 'AbortError')
+  resolveFetch(new Response(JSON.stringify({ access_token: 'shared-tok', expires_in: 3600 }), { status: 200 }))
+  assert.equal(await p2, 'shared-tok')
+  assert.equal(fetchCount, 1)
+
+  // GCP-39: fetchWithTimeout aborts hanging requests after timeoutMs.
+  let timeoutErr: Error | null = null
+  try {
+    await fetchWithTimeout(
+      async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        }),
+      'https://example.com/hang',
+      { method: 'GET' },
+      20
+    )
+  } catch (err) {
+    timeoutErr = err as Error
+  }
+  assert.ok(timeoutErr?.message.includes('timed out'))
+
+  // GCP-47: listSpaces is removed from GoogleChatRestTransport.
+  assert.equal('listSpaces' in GoogleChatRestTransport.prototype, false)
+})
+
+test('GCP-26 & GCP-39: PubSub empty testIamPermissions message and slower 5-minute backoff on permanent auth/403 errors', async () => {
+  const tokenProvider = {
+    getAccessToken: async () => 'tok',
+    invalidate: () => {},
+    getMode: () => 'keyless' as const,
+    getPrincipalEmail: () => 'sa@example.com'
+  }
+  const sub = 'projects/example-gchat-project/subscriptions/orca-gchat-sub'
+  const emptyClient = new PubSubClient({
+    tokenProvider,
+    fetchImpl: async () => new Response('{}', { status: 200 })
+  })
+  const perm = await emptyClient.testConsumePermission(sub)
+  assert.equal(perm.status, 'denied')
+  assert.ok(perm.detail.toLowerCase().includes('missing/deleted'))
+  assert.ok(perm.detail.includes('pubsub.subscriptions.consume'))
+
+  // Permanent 403 / AuthError backoff ramps from 30s up to 5 minutes (300_000ms).
+  const sleeps: number[] = []
+  let attempts = 0
+  let loopRef: PubSubPullLoop | null = null
+  loopRef = new PubSubPullLoop({
+    client: {
+      pull: async () => {
+        attempts += 1
+        if (attempts <= 5) {
+          throw new PubSubHttpError(403, 'forbidden')
+        }
+        throw new AuthError('impersonation_denied', 'denied', 403)
+      },
+      acknowledge: async () => {},
+      modifyAckDeadline: async () => {}
+    } as unknown as PubSubClient,
+    subscription: sub,
+    random: () => 0,
+    onBatch: async () => {},
+    sleep: async (ms) => {
+      sleeps.push(ms)
+      if (sleeps.length >= 6) {
+        void loopRef?.stop()
+      }
+    }
+  })
+  loopRef.start()
+  await new Promise((r) => setTimeout(r, 30))
+  await loopRef.stop()
+  assert.deepEqual(sleeps.slice(0, 6), [30_000, 60_000, 120_000, 240_000, 300_000, 300_000])
 })

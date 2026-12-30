@@ -3,7 +3,6 @@ import { createSign } from 'node:crypto'
 
 export const GCHAT_SCOPE = 'https://www.googleapis.com/auth/chat.bot'
 export const PUBSUB_SCOPE = 'https://www.googleapis.com/auth/pubsub'
-export const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 
 const ALLOWED_TOKEN_URIS = new Set([
   'https://oauth2.googleapis.com/token',
@@ -12,6 +11,8 @@ const ALLOWED_TOKEN_URIS = new Set([
 
 const EARLY_REFRESH_MARGIN_MS = 120_000
 const DEFAULT_TOKEN_LIFETIME_SEC = 3600
+const JWT_IAT_BACKDATE_SEC = 30
+export const DEFAULT_HTTP_TIMEOUT_MS = 20_000
 
 export type AuthErrorCode =
   | 'reauth_required'
@@ -59,18 +60,137 @@ export function saSecretKey(connectionId: string): string {
   return `sa:${connectionId}`
 }
 
+export function isContextAwareAccessText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return (
+    lower.includes('context aware access') ||
+    lower.includes('context-aware access')
+  )
+}
+
+export function parseGoogleApiErrorReason(text: string): string | null {
+  if (!text || !text.trim()) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const root = parsed as Record<string, unknown>
+  const errObj =
+    root.error && typeof root.error === 'object' && !Array.isArray(root.error)
+      ? (root.error as Record<string, unknown>)
+      : root
+  const details = Array.isArray(errObj.details) ? errObj.details : []
+  for (const item of details) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const reason = (item as Record<string, unknown>).reason
+    if (typeof reason === 'string' && reason.trim()) {
+      return reason.trim()
+    }
+  }
+  return null
+}
+
+export function isScopeErrorText(text: string): boolean {
+  const lower = text.toLowerCase()
+  if (
+    lower.includes('insufficient authentication scopes') ||
+    lower.includes('access_token_scope_insufficient') ||
+    lower.includes('insufficientpermissions')
+  ) {
+    return true
+  }
+  return parseGoogleApiErrorReason(text) === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT'
+}
+
 export function isReauthErrorText(text: string): boolean {
   const lower = text.toLowerCase()
+  // Exclude service-account credential hints and Context-Aware Access blocks that interactive re-login cannot fix.
+  if (
+    lower.includes('--cred-file') ||
+    lower.includes('activate-service-account') ||
+    isContextAwareAccessText(text)
+  ) {
+    return false
+  }
   return (
     lower.includes('reauthentication required') ||
     lower.includes('reauthentication failed') ||
+    lower.includes('reauth is required') ||
+    lower.includes('invalid_rapt') ||
     lower.includes('refresherror') ||
     lower.includes('invalid_grant') ||
     lower.includes('cannot prompt for password') ||
-    lower.includes('please run') && lower.includes('auth login') ||
+    (lower.includes('please run') && lower.includes('auth login')) ||
     lower.includes('token has expired') ||
-    lower.includes('credentials are no longer valid')
+    lower.includes('token has been expired or revoked') ||
+    lower.includes('credentials are no longer valid') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid authentication credentials') ||
+    lower.includes('does not have any valid credentials') ||
+    lower.includes('insufficient authentication scopes') ||
+    lower.includes('google cloud session expired')
   )
+}
+
+function makeAbortError(): Error {
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(makeAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
+export async function fetchWithTimeout(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS
+): Promise<Response> {
+  const callerSignal = init?.signal
+  if (callerSignal?.aborted) {
+    throw makeAbortError()
+  }
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const onCallerAbort = () => controller.abort()
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new Error(`HTTP request timed out after ${timeoutMs}ms`)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
 }
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -146,12 +266,14 @@ export type SaKeyProviderOptions = {
   key: ServiceAccountKeyJson
   fetchImpl?: FetchLike
   now?: () => number
+  timeoutMs?: number
 }
 
 export class SaKeyTokenProvider implements TokenProvider {
   private readonly key: ServiceAccountKeyJson
   private readonly fetchImpl: FetchLike
   private readonly now: () => number
+  private readonly timeoutMs: number
   private readonly cache = new Map<string, CachedToken>()
   private readonly inFlight = new Map<string, Promise<string>>()
 
@@ -159,6 +281,7 @@ export class SaKeyTokenProvider implements TokenProvider {
     this.key = options.key
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
     this.now = options.now ?? (() => Date.now())
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   }
 
   getMode(): 'sa-key' {
@@ -178,21 +301,27 @@ export class SaKeyTokenProvider implements TokenProvider {
   }
 
   async getAccessToken(scope: string, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw makeAbortError()
+    }
     const cached = this.cache.get(scope)
     if (cached && cached.expiresAtMs - EARLY_REFRESH_MARGIN_MS > this.now()) {
       return cached.token
     }
-    const existing = this.inFlight.get(scope)
-    if (existing) return existing
-
-    const promise = this.mintToken(scope, signal).finally(() => {
-      this.inFlight.delete(scope)
-    })
-    this.inFlight.set(scope, promise)
-    return promise
+    let promise = this.inFlight.get(scope)
+    if (!promise) {
+      // Detach shared mint from any individual caller's AbortSignal so one abort does not poison concurrent waiters.
+      promise = this.mintToken(scope).finally(() => {
+        this.inFlight.delete(scope)
+      })
+      void promise.catch(() => {})
+      this.inFlight.set(scope, promise)
+    }
+    return awaitWithAbort(promise, signal)
   }
 
   private createSignedJwt(scope: string, nowSec: number): string {
+    const issuedAt = nowSec - JWT_IAT_BACKDATE_SEC
     const header = base64UrlEncode(
       JSON.stringify({
         alg: 'RS256',
@@ -205,8 +334,8 @@ export class SaKeyTokenProvider implements TokenProvider {
         iss: this.key.client_email,
         scope,
         aud: this.key.token_uri,
-        iat: nowSec,
-        exp: nowSec + DEFAULT_TOKEN_LIFETIME_SEC
+        iat: issuedAt,
+        exp: issuedAt + DEFAULT_TOKEN_LIFETIME_SEC
       })
     )
     const signingInput = `${header}.${claim}`
@@ -222,7 +351,7 @@ export class SaKeyTokenProvider implements TokenProvider {
     return `${signingInput}.${base64UrlEncode(signature)}`
   }
 
-  private async mintToken(scope: string, signal?: AbortSignal): Promise<string> {
+  private async mintToken(scope: string): Promise<string> {
     const nowMs = this.now()
     const assertion = this.createSignedJwt(scope, Math.floor(nowMs / 1000))
     const body = new URLSearchParams({
@@ -230,18 +359,25 @@ export class SaKeyTokenProvider implements TokenProvider {
       assertion
     })
 
-    const res = await this.fetchImpl(this.key.token_uri, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-      signal
-    })
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      this.key.token_uri,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: body.toString()
+      },
+      this.timeoutMs
+    )
 
     const text = await res.text()
     if (!res.ok) {
+      const clockHint = text.toLowerCase().includes('invalid_grant')
+        ? ' Verify your system clock is accurate and that the service account key has not been revoked.'
+        : ''
       throw new AuthError(
         'token_exchange_failed',
-        `Google OAuth2 token exchange failed (HTTP ${res.status}): ${redactErrorBody(text)}`,
+        `Google OAuth2 token exchange failed (HTTP ${res.status}): ${redactErrorBody(text)}${clockHint}`,
         res.status
       )
     }
@@ -274,6 +410,7 @@ export type KeylessProviderOptions = {
   getOperatorAccessToken: (signal?: AbortSignal) => Promise<string>
   fetchImpl?: FetchLike
   now?: () => number
+  timeoutMs?: number
 }
 
 export class KeylessImpersonationTokenProvider implements TokenProvider {
@@ -282,6 +419,7 @@ export class KeylessImpersonationTokenProvider implements TokenProvider {
   private readonly getOperatorAccessToken: (signal?: AbortSignal) => Promise<string>
   private readonly fetchImpl: FetchLike
   private readonly now: () => number
+  private readonly timeoutMs: number
   private readonly cache = new Map<string, CachedToken>()
   private readonly inFlight = new Map<string, Promise<string>>()
 
@@ -291,6 +429,7 @@ export class KeylessImpersonationTokenProvider implements TokenProvider {
     this.getOperatorAccessToken = options.getOperatorAccessToken
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
     this.now = options.now ?? (() => Date.now())
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   }
 
   getMode(): 'keyless' {
@@ -310,27 +449,54 @@ export class KeylessImpersonationTokenProvider implements TokenProvider {
   }
 
   async getAccessToken(scope: string, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw makeAbortError()
+    }
     const cached = this.cache.get(scope)
     if (cached && cached.expiresAtMs - EARLY_REFRESH_MARGIN_MS > this.now()) {
       return cached.token
     }
-    const existing = this.inFlight.get(scope)
-    if (existing) return existing
-
-    const promise = this.mintImpersonatedToken(scope, signal).finally(() => {
-      this.inFlight.delete(scope)
-    })
-    this.inFlight.set(scope, promise)
-    return promise
+    let promise = this.inFlight.get(scope)
+    if (!promise) {
+      // Detach shared mint from any individual caller's AbortSignal so one abort does not poison concurrent waiters.
+      promise = this.mintImpersonatedToken(scope).finally(() => {
+        this.inFlight.delete(scope)
+      })
+      void promise.catch(() => {})
+      this.inFlight.set(scope, promise)
+    }
+    return awaitWithAbort(promise, signal)
   }
 
-  private async mintImpersonatedToken(scope: string, signal?: AbortSignal): Promise<string> {
+  private async mintImpersonatedToken(scope: string): Promise<string> {
     let operatorToken: string
     try {
-      operatorToken = await this.getOperatorAccessToken(signal)
+      operatorToken = await this.getOperatorAccessToken()
     } catch (err) {
       if (err instanceof AuthError) throw err
+      const errCode =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : null
+      if (errCode === 'reauth_required') {
+        throw new AuthError(
+          'reauth_required',
+          'Google Cloud session expired. Sign in again to refresh keyless credentials.'
+        )
+      }
       const msg = err instanceof Error ? err.message : String(err)
+      if (isContextAwareAccessText(msg)) {
+        throw new AuthError(
+          'impersonation_denied',
+          `Access blocked by Google Workspace Context-Aware Access policy. Signing in again will not resolve this; contact your Workspace administrator. (${redactErrorBody(msg)})`
+        )
+      }
+      if (isScopeErrorText(msg)) {
+        throw new AuthError(
+          'reauth_required',
+          'Google Cloud credentials have insufficient authentication scopes. Sign in again to grant the required scopes.'
+        )
+      }
       if (isReauthErrorText(msg)) {
         throw new AuthError(
           'reauth_required',
@@ -344,22 +510,41 @@ export class KeylessImpersonationTokenProvider implements TokenProvider {
     }
 
     const endpoint = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(this.saEmail)}:generateAccessToken`
-    const res = await this.fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${operatorToken}`,
-        'content-type': 'application/json',
-        'x-goog-user-project': this.projectId
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${operatorToken}`,
+          'content-type': 'application/json',
+          'x-goog-user-project': this.projectId
+        },
+        body: JSON.stringify({
+          scope: [scope],
+          lifetime: `${DEFAULT_TOKEN_LIFETIME_SEC}s`
+        })
       },
-      body: JSON.stringify({
-        scope: [scope],
-        lifetime: `${DEFAULT_TOKEN_LIFETIME_SEC}s`
-      }),
-      signal
-    })
+      this.timeoutMs
+    )
 
     const text = await res.text()
     if (!res.ok) {
+      if (isContextAwareAccessText(text)) {
+        throw new AuthError(
+          'impersonation_denied',
+          `Access blocked by Google Workspace Context-Aware Access policy for ${this.saEmail}. Signing in again will not resolve this; contact your Workspace administrator.`,
+          res.status
+        )
+      }
+      const reason = parseGoogleApiErrorReason(text)
+      if (reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' || isScopeErrorText(text)) {
+        throw new AuthError(
+          'reauth_required',
+          'Google Cloud credentials have insufficient authentication scopes. Sign in again to refresh keyless credentials with required scopes.',
+          res.status
+        )
+      }
       if (res.status === 401 || isReauthErrorText(text)) {
         throw new AuthError(
           'reauth_required',
@@ -368,6 +553,27 @@ export class KeylessImpersonationTokenProvider implements TokenProvider {
         )
       }
       if (res.status === 403) {
+        if (reason === 'SERVICE_DISABLED') {
+          throw new AuthError(
+            'impersonation_denied',
+            `IAM Service Account Credentials API (iamcredentials.googleapis.com) is disabled in project ${this.projectId}. Enable the API and retry.`,
+            res.status
+          )
+        }
+        if (reason === 'USER_PROJECT_DENIED') {
+          throw new AuthError(
+            'impersonation_denied',
+            `Operator account lacks serviceusage.services.use permission (roles/serviceusage.serviceUsageConsumer) on project ${this.projectId}. Grant this role and retry.`,
+            res.status
+          )
+        }
+        if (reason === 'VPC_SERVICE_CONTROLS' || /vpc service controls/i.test(text)) {
+          throw new AuthError(
+            'impersonation_denied',
+            `Request blocked by VPC Service Controls perimeter on project ${this.projectId}. Ask your GCP administrator to allow access.`,
+            res.status
+          )
+        }
         throw new AuthError(
           'impersonation_denied',
           `Impersonation denied for ${this.saEmail}: ${redactErrorBody(text)}`,

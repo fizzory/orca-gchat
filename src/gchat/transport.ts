@@ -1,5 +1,7 @@
 // TransportAdapter interface and Google Chat REST v1 client with per-Space write pacing.
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
+  fetchWithTimeout,
   GCHAT_SCOPE,
   redactErrorBody,
   type FetchLike,
@@ -63,7 +65,6 @@ export interface TransportAdapter {
   ): Promise<CreatedChatMessage>
   getSpace(spaceName: string): Promise<ChatSpaceInfo>
   findDirectMessage(userId: string): Promise<ChatSpaceInfo | null>
-  listSpaces(): Promise<ChatSpaceInfo[]>
   postChunked(params: PostChunkedParams): Promise<{
     threadName: string | null
     messageNames: string[]
@@ -198,6 +199,7 @@ export type GoogleChatRestTransportOptions = {
   now?: () => number
   random?: () => number
   minSpaceWriteIntervalMs?: number
+  timeoutMs?: number
 }
 
 export class GoogleChatRestTransport implements TransportAdapter {
@@ -206,6 +208,7 @@ export class GoogleChatRestTransport implements TransportAdapter {
   private readonly sleep: (ms: number) => Promise<void>
   private readonly random: () => number
   private readonly pacer: SpaceWritePacer
+  private readonly timeoutMs: number
 
   constructor(options: GoogleChatRestTransportOptions) {
     this.tokenProvider = options.tokenProvider
@@ -213,6 +216,7 @@ export class GoogleChatRestTransport implements TransportAdapter {
     this.sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
     const now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
     this.pacer = new SpaceWritePacer(
       options.minSpaceWriteIntervalMs ?? DEFAULT_MIN_SPACE_WRITE_INTERVAL_MS,
       now,
@@ -229,14 +233,19 @@ export class GoogleChatRestTransport implements TransportAdapter {
     for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
       const executeAttempt = async () => {
         const token = await this.tokenProvider.getAccessToken(GCHAT_SCOPE)
-        const res = await this.fetchImpl(url, {
-          method: init.method,
-          headers: {
-            authorization: `Bearer ${token}`,
-            ...(init.body ? { 'content-type': 'application/json' } : {})
+        const res = await fetchWithTimeout(
+          this.fetchImpl,
+          url,
+          {
+            method: init.method,
+            headers: {
+              authorization: `Bearer ${token}`,
+              ...(init.body ? { 'content-type': 'application/json' } : {})
+            },
+            ...(init.body ? { body: init.body } : {})
           },
-          ...(init.body ? { body: init.body } : {})
-        })
+          this.timeoutMs
+        )
         const text = await res.text()
         return { res, text }
       }
@@ -369,31 +378,6 @@ export class GoogleChatRestTransport implements TransportAdapter {
       )
     }
     return parseSpaceInfo(JSON.parse(res.text) as Record<string, unknown>)
-  }
-
-  async listSpaces(): Promise<ChatSpaceInfo[]> {
-    const out: ChatSpaceInfo[] = []
-    let pageToken = ''
-    for (let page = 0; page < 5; page++) {
-      const qs = pageToken ? `?pageSize=100&pageToken=${encodeURIComponent(pageToken)}` : '?pageSize=100'
-      const res = await this.requestWithRetry(`${CHAT_API_BASE}/spaces${qs}`, { method: 'GET' })
-      if (!res.ok) {
-        throw new ChatApiError(
-          res.status,
-          `Chat spaces.list failed (HTTP ${res.status}): ${redactErrorBody(res.text)}`
-        )
-      }
-      const parsed = JSON.parse(res.text || '{}') as {
-        spaces?: Array<Record<string, unknown>>
-        nextPageToken?: unknown
-      }
-      if (Array.isArray(parsed.spaces)) {
-        for (const s of parsed.spaces) out.push(parseSpaceInfo(s))
-      }
-      pageToken = typeof parsed.nextPageToken === 'string' ? parsed.nextPageToken : ''
-      if (!pageToken) break
-    }
-    return out
   }
 
   async postChunked(params: PostChunkedParams): Promise<{

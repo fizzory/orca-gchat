@@ -249,7 +249,15 @@ export class OutboxPoller {
         }
       }
 
-      const transport = await this.deps.getTransport(conn)
+      let transport: TransportAdapter
+      try {
+        transport = await this.deps.getTransport(conn)
+      } catch (err) {
+        this.deps.onLog?.(
+          `outbox transport unavailable: ${err instanceof Error ? err.message : String(err)}`
+        )
+        return false
+      }
       for (const [wmKey, target] of targets.entries()) {
         const active = await this.pollTarget(conn, wmKey, target, transport)
         if (active) hadActivity = true
