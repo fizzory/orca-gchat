@@ -96,15 +96,33 @@ export type ExistingChatApp = {
 }
 
 export type PreflightStatus = {
-  state: 'idle' | 'checking' | 'ready' | 'collision' | 'missing-iam' | 'signed-out' | 'error'
+  state:
+    | 'idle'
+    | 'checking'
+    | 'cli-missing'
+    | 'ready'
+    | 'collision'
+    | 'missing-iam'
+    | 'signed-out'
+    | 'error'
   projectId?: string
+  account?: string | null
   authMode: AuthMode
   keyPolicyBlocked?: boolean
+  saCreationBlocked?: boolean
   billingEnabled?: boolean
   existingApp?: ExistingChatApp | null
   missingPermissions?: string[]
+  cliErrorReason?: string
+  workspaceNote?: string
   summary: string
   detail?: string
+}
+
+export type LoginJobState = {
+  status: 'running' | 'failed' | 'cancelled'
+  startedAt: number
+  error?: string
 }
 
 export type ProvisionStage = {
@@ -191,7 +209,14 @@ export type HealthCheckItem = {
   label: string
   status: 'pass' | 'warn' | 'fail'
   detail: string
-  fixAction?: 'signin' | 'retry-host' | 'switch-keyless' | 'check-membership' | 'run-probe'
+  fixAction?:
+    | 'signin'
+    | 'retry-host'
+    | 'switch-keyless'
+    | 'replace-key'
+    | 'restart-listener'
+    | 'check-membership'
+    | 'run-probe'
   fixLabel?: string
 }
 
@@ -222,6 +247,14 @@ export type ConnectionRecord = {
   topic: string
   subscription: string
   authMode: AuthMode
+  operatorAccount?: string | null
+  runtimeSaEmail?: string
+  keyId?: string
+  keyOwnedByPlugin?: boolean
+  consolePending?: boolean
+  consoleUrl?: string
+  consoleItems?: ConsoleFallbackItem[]
+  credentialMissing?: boolean
   hostMachineLabel: string
   desiredState?: 'running' | 'paused'
   lastPullAt: number | null
@@ -240,9 +273,14 @@ export type ConnectorUiSnapshot = {
   bots: BotOption[]
   selectedBotId: string | null
   gcloudSignedInAccount: string | null
+  gcloudAccounts?: string[]
   projects: GcpProjectOption[]
+  projectsTruncated?: boolean
+  projectsError?: string | null
   selectedProjectId: string | null
   preflight: PreflightStatus
+  loginJob?: LoginJobState | null
+  platform?: string
   provisionJob: ProvisionJobState | null
   pairing: PairingState | null
   connection: ConnectionRecord | null
@@ -277,6 +315,7 @@ declare module 'orca' {
         projectId: string
         authMode?: AuthMode
         useExistingApp?: boolean
+        testUsers?: string[]
       }
       output: ConnectorUiSnapshot
     }
@@ -330,14 +369,23 @@ declare module 'orca' {
       output: ConnectorUiSnapshot
     }
     /** Disconnects the local Google Chat connection without deleting GCP resources. */
-    'ui.disconnect': { output: ConnectorUiSnapshot }
+    'ui.disconnect': { input?: { revokeKey?: boolean }; output: ConnectorUiSnapshot }
     /** Loads or clears a preview UI scenario (used by check/shot visual review). */
     'ui.loadScenario': {
       input: { scenario: UiScenarioName | null }
       output: ConnectorUiSnapshot
     }
     /** Launches interactive Google Cloud sign-in (--no-activate) and refreshes project list. */
-    'ui.gcloudSignIn': { output: ConnectorUiSnapshot }
+    'ui.gcloudSignIn': { input?: { account?: string }; output: ConnectorUiSnapshot }
+    /** Cancels an active Google Cloud sign-in flow. */
+    'ui.cancelSignIn': { output: ConnectorUiSnapshot }
+    /** Supplies or replaces a credential for an imported/missing-credential connection. */
+    'ui.supplyCredential': {
+      input: { mode: 'create-key' | 'key-file' | 'keyless'; keyFilePath?: string }
+      output: ConnectorUiSnapshot
+    }
+    /** Re-reads chatAppConfig to verify manual Console setup is complete. */
+    'ui.verifyConsoleSetup': { output: ConnectorUiSnapshot }
     /** Refreshes Orca bots and Google Cloud project discovery in the worker. */
     'ui.refreshDiscovery': { output: ConnectorUiSnapshot }
     /** Imports a credential-free Setup Profile JSON or paused himmes config.toml from a local path. */

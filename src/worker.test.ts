@@ -934,3 +934,21 @@ test('worker refreshDiscovery surfaces expired gcloud session as signed-out and 
     await worker.deactivate()
   }
 })
+
+test('test runner never falls through to real process execution when loadChildProcess is omitted (GCP-43)', async () => {
+  main.setRuntimeDepsForTest({ now: () => 1798448000000 })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const snap = await worker.request('ui.snapshot')
+    assert.equal(snap.gcloudSignedInAccount, null)
+    const probe = await worker.request('probe.runtime', { runCli: true })
+    assert.equal(probe.orcaBin.resolved, null)
+    assert.equal(probe.gcloudBin.resolved, null)
+  } finally {
+    await worker.deactivate()
+  }
+})

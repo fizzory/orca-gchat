@@ -124,9 +124,26 @@ type LiveRuntime = {
 }
 
 let live: LiveRuntime | null = null
+let testDepsConfigured = false
+
+const defaultTestChildProcessLoader: NonNullable<RuntimeDeps['loadChildProcess']> = async () => ({
+  exists: () => false,
+  execFile: async (bin: string, args: readonly string[]): Promise<ExecFileOutcome> => {
+    throw new Error(`Unexpected real process spawn in test: ${bin} ${args.join(' ')}`)
+  }
+})
 
 export function setRuntimeDepsForTest(deps: RuntimeDeps): void {
-  activeDeps = deps
+  testDepsConfigured = true
+  const hasExplicit = Object.prototype.hasOwnProperty.call(deps, 'loadChildProcess')
+  activeDeps = hasExplicit
+    ? { ...deps }
+    : { ...deps, loadChildProcess: defaultTestChildProcessLoader }
+}
+
+export function resetRuntimeDepsForTest(): void {
+  testDepsConfigured = false
+  activeDeps = {}
 }
 
 function nowMs(): number {
@@ -288,6 +305,9 @@ async function getExecRunnerForRuntime(): Promise<ExecRunner | null> {
       exists: custom.exists,
       execFile: (bin, args, opts) => custom.execFile(bin, args, opts.timeoutMs)
     }
+  }
+  if (testDepsConfigured) {
+    throw new Error('Unexpected real process spawn in test: loadChildProcess was not provided.')
   }
   return createDefaultExecRunner()
 }

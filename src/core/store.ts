@@ -2,6 +2,7 @@
 import type {
   AllowedUser,
   AuthMode,
+  ConsoleFallbackItem,
   ImportMigrationState,
   ProvisionJobState,
   RouteRecord
@@ -28,6 +29,10 @@ export type StoredConnection = {
   operatorAccount: string | null
   keyId?: string
   keyOwnedByPlugin?: boolean
+  consolePending?: boolean
+  consoleUrl?: string
+  consoleItems?: ConsoleFallbackItem[]
+  classicPublisherNeeded?: boolean
   hostMachineLabel: string
   desiredState: 'running' | 'paused'
   lastPullAt: number | null
@@ -141,6 +146,7 @@ export type PersistedConnectorState = {
   outboxWatermarks: Record<string, OutboxWatermark>
   importState: ImportMigrationState | null
   provisionJob: ProvisionJobState | null
+  preferredOperatorAccount?: string | null
 }
 
 export interface StorageLike {
@@ -160,7 +166,8 @@ export function createEmptyState(): PersistedConnectorState {
     dedupJournal: {},
     outboxWatermarks: {},
     importState: null,
-    provisionJob: null
+    provisionJob: null,
+    preferredOperatorAccount: null
   }
 }
 
@@ -219,7 +226,9 @@ function hydrateState(raw: unknown): PersistedConnectorState {
         ? obj.outboxWatermarks
         : {},
     importState: obj.importState ?? null,
-    provisionJob: obj.provisionJob ?? null
+    provisionJob: obj.provisionJob ?? null,
+    preferredOperatorAccount:
+      typeof obj.preferredOperatorAccount === 'string' ? obj.preferredOperatorAccount : null
   }
 }
 
