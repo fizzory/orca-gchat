@@ -15,27 +15,50 @@ import type {
 // Fixed anchor timestamp matching the Phase 0 fixture window.
 const BASE_NOW = 1798448000000
 
+// Pre-encoded synthetic geometric SVG avatars (browser-safe; no Buffer dependency or copyrighted assets).
+const SYNTHETIC_HELPER_AVATAR =
+  'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3QgeD0iMTQiIHk9IjIwIiB3aWR0aD0iMzYiIGhlaWdodD0iMjgiIHJ4PSIxMCIgZmlsbD0iIzFmMTczMCIvPjxjaXJjbGUgY3g9IjI2IiBjeT0iMzQiIHI9IjQiIGZpbGw9IiNjOWI4ZTgiLz48Y2lyY2xlIGN4PSIzOCIgY3k9IjM0IiByPSI0IiBmaWxsPSIjYzliOGU4Ii8+PHJlY3QgeD0iMjkiIHk9IjEyIiB3aWR0aD0iNiIgaGVpZ2h0PSI4IiByeD0iMyIgZmlsbD0iIzFmMTczMCIvPjxjaXJjbGUgY3g9IjMyIiBjeT0iMTEiIHI9IjQiIGZpbGw9IiM1YjNmYTAiLz48L3N2Zz4='
+const SYNTHETIC_DOCS_AVATAR =
+  'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3QgeD0iMTYiIHk9IjEyIiB3aWR0aD0iMzIiIGhlaWdodD0iNDAiIHJ4PSI2IiBmaWxsPSIjMTIyODNhIi8+PHJlY3QgeD0iMjMiIHk9IjIyIiB3aWR0aD0iMTgiIGhlaWdodD0iNCIgcng9IjIiIGZpbGw9IiNiM2RiZjQiLz48cmVjdCB4PSIyMyIgeT0iMzEiIHdpZHRoPSIxOCIgaGVpZ2h0PSI0IiByeD0iMiIgZmlsbD0iI2IzZGJmNCIvPjxyZWN0IHg9IjIzIiB5PSI0MCIgd2lkdGg9IjExIiBoZWlnaHQ9IjQiIHJ4PSIyIiBmaWxsPSIjNjdiN2U4Ii8+PC9zdmc+'
+
 const BASE_BOTS: BotOption[] = [
   {
     id: 'bot-helper',
     name: 'Helper Bot',
     environment: null,
     hostLabel: 'Local',
-    online: true
+    online: true,
+    avatar: {
+      kind: 'image',
+      dataUri: SYNTHETIC_HELPER_AVATAR,
+      backgroundColor: '#c9b8e8',
+      source: 'synthetic'
+    }
   },
   {
     id: 'bot-ops',
     name: 'Ops Bot',
     environment: 'remote-ops-host',
     hostLabel: 'remote-ops-host',
-    online: true
+    online: true,
+    avatar: {
+      kind: 'initials',
+      initials: 'OB',
+      backgroundColor: '#334155'
+    }
   },
   {
     id: 'bot-docs',
     name: 'Docs Bot',
     environment: null,
     hostLabel: 'Local',
-    online: true
+    online: true,
+    avatar: {
+      kind: 'image',
+      dataUri: SYNTHETIC_DOCS_AVATAR,
+      backgroundColor: '#b3dbf4',
+      source: 'synthetic'
+    }
   }
 ]
 
@@ -97,6 +120,7 @@ function makeConnection(
     subscription: 'projects/example-gchat-project/subscriptions/orca-gchat-spike-sub',
     authMode: 'sa-key',
     hostMachineLabel: 'this Mac',
+    desiredState: 'running',
     lastPullAt: BASE_NOW - 12_000,
     lastEventAt: BASE_NOW - 95_000,
     capabilities: {
@@ -142,13 +166,15 @@ const SAMPLE_THREADS: ThreadSummary[] = [
     id: 'thr-1',
     title: 'RDS replica lag check',
     routeLabel: '#ops-alerts',
+    botId: 'bot-ops',
     botName: 'Ops Bot',
     updatedAt: BASE_NOW - 4 * 60_000
   },
   {
     id: 'thr-2',
     title: 'Draft release note summary',
-    routeLabel: 'Direct message',
+    routeLabel: 'Direct message · Alex Rivera',
+    botId: 'bot-helper',
     botName: 'Helper Bot',
     updatedAt: BASE_NOW - 28 * 60_000
   },
@@ -156,6 +182,7 @@ const SAMPLE_THREADS: ThreadSummary[] = [
     id: 'thr-3',
     title: 'ALB 5xx spike triage',
     routeLabel: '#ops-alerts',
+    botId: 'bot-ops',
     botName: 'Ops Bot',
     updatedAt: BASE_NOW - 3 * 60 * 60_000
   }
@@ -196,6 +223,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     selectedProjectId: 'example-gchat-project',
     preflight: {
       state: 'ready',
+      projectId: 'example-gchat-project',
       authMode: 'sa-key',
       keyPolicyBlocked: false,
       billingEnabled: true,
@@ -225,6 +253,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     selectedProjectId: 'himmes-example-001',
     preflight: {
       state: 'collision',
+      projectId: 'himmes-example-001',
       authMode: 'sa-key',
       keyPolicyBlocked: false,
       billingEnabled: true,
@@ -272,7 +301,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
         { id: 'chat-app', label: 'Configure Chat app', status: 'pending' },
         { id: 'auth', label: 'Save Keychain credential', status: 'pending' }
       ],
-      propagationHint: 'Waiting for Google permissions (~1 min) · safe to switch tabs'
+      propagationHint: 'Waiting for Google permissions (~1 min) · Setup continues in the background'
     },
     pairing: null,
     connection: null,
@@ -460,6 +489,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     provisionJob: null,
     pairing: null,
     connection: makeConnection({
+      desiredState: 'paused',
       capabilities: {
         replies: 'paused',
         decisions: 'read-only',
@@ -539,6 +569,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
     pairing: null,
     connection: makeConnection({
       authMode: 'keyless',
+      desiredState: 'running',
       capabilities: {
         replies: 'error',
         decisions: 'read-only',
@@ -580,6 +611,7 @@ export const SCENARIOS: Record<UiScenarioName, ConnectorUiSnapshot> = {
       projectNumber: '900000000003',
       topic: 'projects/himmes-example-001/topics/chat-events',
       subscription: 'projects/himmes-example-001/subscriptions/himmes-chat-sub',
+      desiredState: 'paused',
       capabilities: {
         replies: 'paused',
         decisions: 'read-only',

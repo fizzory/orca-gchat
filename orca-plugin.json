@@ -23,8 +23,8 @@
         "id": "gchat",
         "title": "Google Chat",
         "icon": "bot",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.ts",
+        "ui": "html"
       }
     ],
     "statusBarItems": [
