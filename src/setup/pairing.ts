@@ -156,8 +156,15 @@ export class PairingManager {
             const dm = await transport.findDirectMessage(event.senderId)
             verifiedDm = Boolean(dm && dm.name === event.spaceName && dm.singleUserBotDm)
           }
-        } catch {
-          verifiedDm = false
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.session.state = {
+            ...this.session.state,
+            showTroubleshoot: true,
+            error: `Could not verify direct message with Google Chat: ${msg}`
+          }
+          this.deps.onUpdate({ ...this.session.state })
+          throw err
         }
       }
       if (!verifiedDm) return false
@@ -181,7 +188,8 @@ export class PairingManager {
       ...this.session.state,
       status: 'confirming',
       candidate,
-      showTroubleshoot: false
+      showTroubleshoot: false,
+      error: undefined
     }
     this.deps.onUpdate({ ...this.session.state })
     return true

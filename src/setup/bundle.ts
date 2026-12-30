@@ -58,6 +58,11 @@ export function exportSetupProfile(conn: StoredConnection, nowMs = Date.now()): 
   return JSON.stringify(profile, null, 2)
 }
 
+const TOPIC_PATH_RE = /^projects\/([a-z][a-z0-9-]{4,28}[a-z0-9])\/topics\/[A-Za-z0-9._~+%:-]+$/
+const SUBSCRIPTION_PROJECT_RE = /^projects\/([a-z][a-z0-9-]{4,28}[a-z0-9])\/subscriptions\/[^/]+$/
+const SA_EMAIL_RE =
+  /^[a-z][a-z0-9-]{0,28}[a-z0-9]@([a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$/
+
 export function parseSetupProfile(rawJson: string, nowMs = Date.now()): SetupProfileV1 {
   if (Buffer.byteLength(rawJson, 'utf8') > MAX_IMPORT_BYTES) {
     throw new Error('Setup profile exceeds the 64 KiB size limit.')
@@ -87,11 +92,19 @@ export function parseSetupProfile(rawJson: string, nowMs = Date.now()): SetupPro
   if (obj.schemaVersion !== SETUP_PROFILE_VERSION) {
     throw new Error(`Unsupported setup profile schemaVersion: ${String(obj.schemaVersion)}.`)
   }
-  if (typeof obj.expiresAt === 'string' && obj.expiresAt.trim()) {
+  let expiresAt: string | undefined
+  if (obj.expiresAt !== undefined) {
+    if (typeof obj.expiresAt !== 'string' || !obj.expiresAt.trim()) {
+      throw new Error('Setup profile has an invalid expiresAt timestamp (expected ISO-8601 string).')
+    }
     const exp = Date.parse(obj.expiresAt)
-    if (!Number.isFinite(exp) || exp < nowMs) {
+    if (!Number.isFinite(exp)) {
+      throw new Error('Setup profile has an invalid expiresAt timestamp (expected ISO-8601 string).')
+    }
+    if (exp < nowMs) {
       throw new Error('Setup profile has expired.')
     }
+    expiresAt = obj.expiresAt.trim()
   }
 
   const projectId = typeof obj.projectId === 'string' ? obj.projectId.trim() : ''
@@ -103,15 +116,39 @@ export function parseSetupProfile(rawJson: string, nowMs = Date.now()): SetupPro
 
   if (!PROJECT_ID_RE.test(projectId)) throw new Error('Setup profile has an invalid projectId.')
   if (!/^\d{6,20}$/.test(projectNumber)) throw new Error('Setup profile has an invalid projectNumber.')
-  if (!/^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/topics\/[A-Za-z0-9._~+%:-]+$/.test(topic)) {
+
+  const topicMatch = TOPIC_PATH_RE.exec(topic)
+  if (!topicMatch) {
     throw new Error('Setup profile has an invalid topic path.')
   }
+  if (topicMatch[1] !== projectId) {
+    throw new Error(
+      `Setup profile topic belongs to project "${topicMatch[1]}", expected "${projectId}".`
+    )
+  }
+
   if (!isValidSubscriptionPath(subscription)) {
     throw new Error('Setup profile has an invalid subscription path.')
   }
-  if (!runtimeSaEmail.includes('@')) {
-    throw new Error('Setup profile has an invalid runtimeSaEmail.')
+  const subMatch = SUBSCRIPTION_PROJECT_RE.exec(subscription)
+  if (!subMatch || subMatch[1] !== projectId) {
+    throw new Error(
+      `Setup profile subscription belongs to project "${subMatch?.[1] ?? 'unknown'}", expected "${projectId}".`
+    )
   }
+
+  const saMatch = SA_EMAIL_RE.exec(runtimeSaEmail)
+  if (!saMatch) {
+    throw new Error(
+      'Setup profile has an invalid runtimeSaEmail (expected <name>@<project>.iam.gserviceaccount.com).'
+    )
+  }
+  if (saMatch[1] !== projectId) {
+    throw new Error(
+      `Setup profile runtimeSaEmail belongs to project "${saMatch[1]}", expected "${projectId}".`
+    )
+  }
+
   if (!appDisplayName) throw new Error('Setup profile is missing appDisplayName.')
 
   const authMode: AuthMode = obj.authMode === 'keyless' ? 'keyless' : 'sa-key'
@@ -124,7 +161,7 @@ export function parseSetupProfile(rawJson: string, nowMs = Date.now()): SetupPro
     kind: SETUP_PROFILE_KIND,
     schemaVersion: SETUP_PROFILE_VERSION,
     issuedAt: typeof obj.issuedAt === 'string' ? obj.issuedAt : new Date(nowMs).toISOString(),
-    ...(typeof obj.expiresAt === 'string' ? { expiresAt: obj.expiresAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
     appDisplayName,
     projectId,
     projectNumber,
