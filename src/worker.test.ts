@@ -1557,7 +1557,7 @@ test('GCP-10, GCP-30, GCP-31 & GCP-32: cli-missing resets to idle after gcloud i
         if (joined.startsWith('projects list')) {
           const items = Array.from({ length: projectCount }, (_, i) => ({
             projectId: `example-proj-${String(i).padStart(3, '0')}`,
-            projectNumber: String(123456789000 + i),
+            projectNumber: String(100000 + i),
             name: `Example ${i}`
           }))
           return { ok: true, exitCode: 0, stdout: JSON.stringify(items), stderr: '' }
@@ -1577,8 +1577,8 @@ test('GCP-10, GCP-30, GCP-31 & GCP-32: cli-missing resets to idle after gcloud i
       }
       if (url.includes('/v1/projects/')) {
         return makeJsonResponse({
-          projectId: 'example-proj-001',
-          projectNumber: '123456789001',
+          projectId: 'example-gchat-project',
+          projectNumber: '123456789012',
           name: 'Example 1',
           lifecycleState: 'ACTIVE'
         })
@@ -1617,7 +1617,7 @@ test('GCP-10, GCP-30, GCP-31 & GCP-32: cli-missing resets to idle after gcloud i
 
     // 4. GCP-31: refreshDiscovery automatically re-runs preflight when selectedProjectId is set,
     //    and ui.startProvision blocks if preflight.account does not match active account.
-    await worker.request('ui.selectProject', { projectId: 'example-proj-001' })
+    await worker.request('ui.selectProject', { projectId: 'example-gchat-project' })
     const afterSel = await worker.request('ui.snapshot')
     assert.equal(afterSel.preflight.account, 'alex@example.com')
     accounts = [{ account: 'other@example.com', status: 'ACTIVE' }]
@@ -1686,17 +1686,17 @@ test('GCP-13, GCP-14, GCP-15, GCP-26 & GCP-37: missing SA key flow, supplyCreden
     const himmesMismatchPath = path.join(tmpDir, 'himmes-mismatch.toml')
     fs.writeFileSync(
       himmesMismatchPath,
-      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/AAQA_himmes"\nsa_key = "${wrongProjKeyPath}"\n`
+      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/HIMMES"\nsa_key = "${wrongProjKeyPath}"\n`
     )
     const himmesMissingKeyPath = path.join(tmpDir, 'himmes-missing.toml')
     fs.writeFileSync(
       himmesMissingKeyPath,
-      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/AAQA_himmes"\nsa_key = "${path.join(tmpDir, 'does-not-exist.json')}"\n`
+      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/HIMMES"\nsa_key = "${path.join(tmpDir, 'does-not-exist.json')}"\n`
     )
     const himmesBadJsonPath = path.join(tmpDir, 'himmes-badjson.toml')
     fs.writeFileSync(
       himmesBadJsonPath,
-      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/AAQA_himmes"\nsa_key = "${invalidJsonKeyPath}"\n`
+      `[chat]\nproject = "example-gchat-project"\nsubscription = "himmes-sub"\nspace = "spaces/HIMMES"\nsa_key = "${invalidJsonKeyPath}"\n`
     )
 
     const fakeGcloudBin = '/mock-bin/gcloud'
@@ -2147,7 +2147,7 @@ test('GCP-12, GCP-01 & GCP-42: session expiry in provisioning & coexist transiti
           himmesDetected: {
             project: 'example-gchat-project',
             subscription: 'himmes-sub',
-            space: 'spaces/AAQA_himmes',
+            space: 'spaces/HIMMES',
             listenerRunning: true
           },
           himmesStrategy: 'coexist',

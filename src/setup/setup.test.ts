@@ -440,9 +440,9 @@ test('bundle: Setup Profile rejects secrets, cross-project resources, malformed 
   assert.throws(
     () =>
       parseSetupProfile(
-        JSON.stringify({ ...base, topic: 'projects/other-gchat-project/topics/orca-gchat-events' })
+        JSON.stringify({ ...base, topic: 'projects/himmes-example-001/topics/orca-gchat-events' })
       ),
-    /belongs to project "other-gchat-project"/
+    /belongs to project "himmes-example-001"/
   )
 
   // Cross-project subscription
@@ -451,10 +451,10 @@ test('bundle: Setup Profile rejects secrets, cross-project resources, malformed 
       parseSetupProfile(
         JSON.stringify({
           ...base,
-          subscription: 'projects/other-gchat-project/subscriptions/orca-gchat-sub'
+          subscription: 'projects/himmes-example-001/subscriptions/orca-gchat-sub'
         })
       ),
-    /belongs to project "other-gchat-project"/
+    /belongs to project "himmes-example-001"/
   )
 
   // Cross-project runtimeSaEmail
@@ -463,10 +463,13 @@ test('bundle: Setup Profile rejects secrets, cross-project resources, malformed 
       parseSetupProfile(
         JSON.stringify({
           ...base,
-          runtimeSaEmail: 'orca-gchat-bot@other-gchat-project.iam.gserviceaccount.com'
+          projectId: 'himmes-example-001',
+          topic: 'projects/himmes-example-001/topics/orca-gchat-events',
+          subscription: 'projects/himmes-example-001/subscriptions/orca-gchat-sub',
+          runtimeSaEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com'
         })
       ),
-    /belongs to project "other-gchat-project"/
+    /belongs to project "example-gchat-project"/
   )
 
   // Malformed runtimeSaEmail ("@" or regular user email)
@@ -1449,7 +1452,7 @@ test('GCP-30: listProjectsDetailed passes --limit=201, truncates >200, throws on
   const seenArgs: Array<readonly string[]> = []
   const raw201 = Array.from({ length: 201 }, (_, i) => ({
     projectId: `example-proj-${String(i).padStart(3, '0')}`,
-    projectNumber: String(123456789000 + i),
+    projectNumber: String(100000 + i),
     name: `Project ${i}`
   }))
 
@@ -1657,7 +1660,7 @@ test('GCP-12, GCP-19, GCP-27, GCP-28, GCP-29, GCP-47: reauth classification, for
         ok: true,
         exitCode: 0,
         stdout: JSON.stringify({
-          serviceAccountEmail: 'service-999999999999@gcp-sa-gsuiteaddons.iam.gserviceaccount.com'
+          serviceAccountEmail: 'service-123456789012@gcp-sa-gsuiteaddons.iam.gserviceaccount.com'
         }),
         stderr: ''
       })
@@ -1667,7 +1670,7 @@ test('GCP-12, GCP-19, GCP-27, GCP-28, GCP-29, GCP-47: reauth classification, for
   try {
     await mismatchClient.getAddonPublisherEmail(
       'example-gchat-project',
-      '123456789012',
+      '555555555555',
       'owner@example.com',
       2,
       1
