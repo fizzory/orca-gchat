@@ -57,6 +57,7 @@ import {
 import {
   DEFAULT_SA_NAME,
   GcloudClient,
+  GcloudError,
   PROJECT_ID_RE,
   ProvisioningManager
 } from './setup/gcloud'
@@ -527,13 +528,52 @@ async function refreshDiscovery(rt: LiveRuntime): Promise<void> {
   }
 
   // gcloud account + projects (non-interactive, never hangs).
+  const defaultAuthMode: AuthMode = rt.secretsProtection === 'os-keyring' ? 'sa-key' : 'keyless'
   try {
     rt.account = await rt.gcloud.getSignedInAccount()
     if (rt.account) {
       rt.projects = await rt.gcloud.listProjects(rt.account)
+      if (
+        rt.preflight.state === 'signed-out' ||
+        (rt.preflight.state === 'error' && !rt.selectedProjectId)
+      ) {
+        rt.preflight = {
+          state: 'idle',
+          projectId: rt.selectedProjectId ?? '',
+          authMode: defaultAuthMode,
+          summary: 'Select a bot and Google Cloud project to check readiness.'
+        }
+      }
+    } else {
+      rt.projects = []
     }
   } catch (err) {
-    rt.orca.log(`gcloud discovery skipped: ${err instanceof Error ? err.message : String(err)}`)
+    const msg = err instanceof Error ? err.message : String(err)
+    rt.projects = []
+    if (err instanceof GcloudError && err.code === 'reauth_required') {
+      rt.preflight = {
+        state: 'signed-out',
+        projectId: rt.selectedProjectId ?? '',
+        authMode: defaultAuthMode,
+        summary: msg
+      }
+    } else if (err instanceof GcloudError && err.code === 'cli_missing') {
+      rt.preflight = {
+        state: 'error',
+        projectId: rt.selectedProjectId ?? '',
+        authMode: defaultAuthMode,
+        summary: msg
+      }
+    } else if (!rt.selectedProjectId) {
+      rt.preflight = {
+        state: 'error',
+        projectId: '',
+        authMode: defaultAuthMode,
+        summary: 'Unable to list Google Cloud projects',
+        detail: msg
+      }
+    }
+    rt.orca.log(`gcloud discovery skipped: ${msg}`)
   }
 }
 
@@ -1007,6 +1047,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           rt.selectedProjectNumber = res.projectNumber
           rt.selectedProjectName = res.projectName
           rt.selectedMarkupSyntax = res.markupSyntax
+        }
+      } else {
+        rt.preflight = {
+          state: 'idle',
+          projectId: '',
+          authMode: rt.secretsProtection === 'os-keyring' ? 'sa-key' : 'keyless',
+          summary: 'Select a bot and Google Cloud project to check readiness.'
         }
       }
       rt.inlineFeedback = { tone: 'success', text: `Signed in as ${account}` }

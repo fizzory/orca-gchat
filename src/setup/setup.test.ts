@@ -423,3 +423,55 @@ test('prepareExistingConnection discovers spike subscription, binds subscriber, 
   assert.equal(second.subscription, 'projects/example-gchat-project/subscriptions/orca-gchat-spike-sub')
   assert.equal(keyCreateCount, 1) // reused stored SA key without creating a duplicate!
 })
+
+test('gcloud: startInteractiveSignIn uses --force and parses newly logged-in account; listProjects uses --limit=200', async () => {
+  const seenArgs: Array<readonly string[]> = []
+  const gcloud = new GcloudClient({
+    getGcloudBin: async () => '/opt/homebrew/bin/gcloud',
+    exec: {
+      exists: () => true,
+      execFile: async (_bin, args) => {
+        seenArgs.push(args)
+        const joined = args.join(' ')
+        if (joined.startsWith('auth login')) {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: '',
+            stderr: 'You are now logged in as [fresh@example.com].\n'
+          }
+        }
+        if (joined.startsWith('auth list')) {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify([{ account: 'stale@example.com', status: 'ACTIVE' }]),
+            stderr: ''
+          }
+        }
+        if (joined.startsWith('projects list')) {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { projectId: 'example-gchat-project', projectNumber: '123456789012', name: 'Example Chat' }
+            ]),
+            stderr: ''
+          }
+        }
+        return { ok: true, exitCode: 0, stdout: '[]', stderr: '' }
+      }
+    }
+  })
+
+  const account = await gcloud.startInteractiveSignIn()
+  assert.equal(account, 'fresh@example.com')
+  assert.ok(seenArgs[0].includes('--force'))
+  assert.ok(seenArgs[0].includes('--no-activate'))
+
+  const projects = await gcloud.listProjects(account)
+  assert.equal(projects.length, 1)
+  assert.equal(projects[0].id, 'example-gchat-project')
+  assert.ok(seenArgs[1].includes('--limit=200'))
+  assert.ok(seenArgs[1].includes('--account=fresh@example.com'))
+})

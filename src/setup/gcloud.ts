@@ -158,7 +158,7 @@ export class GcloudClient {
   /** Launches browser sign-in without changing the user's active default account or project. */
   async startInteractiveSignIn(signal?: AbortSignal): Promise<string> {
     const out = await this.runGcloud(
-      ['auth', 'login', '--no-activate', '--brief'],
+      ['auth', 'login', '--no-activate', '--brief', '--force'],
       120_000,
       signal,
       true
@@ -169,7 +169,10 @@ export class GcloudClient {
         `Google sign-in failed: ${redactErrorBody(out.stderr || out.error || out.stdout)}`
       )
     }
-    const account = await this.getSignedInAccount(signal)
+    const loggedInMatch = `${out.stderr}\n${out.stdout}`.match(
+      /logged in as \[([^\s[\]]+@[^\s[\]]+)\]/i
+    )
+    const account = loggedInMatch?.[1] ?? (await this.getSignedInAccount(signal))
     if (!account) {
       throw new GcloudError('reauth_required', 'No active Google Cloud account found after sign-in.')
     }
@@ -207,8 +210,8 @@ export class GcloudClient {
       [
         'projects',
         'list',
-        `--account=${account}`,
-        '--limit=50',
+        '--account=' + account,
+        '--limit=200',
         '--format=json'
       ],
       20_000,

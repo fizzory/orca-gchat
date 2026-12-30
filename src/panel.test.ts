@@ -1323,3 +1323,121 @@ test('panel remediations: needs-console priority, coexist sign-in, desiredState 
     restore()
   }
 })
+
+test('panel Step 1 enforces sign-in first when signed out or expired, then switches to project dropdown and Switch button', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    const loadedProjects = [
+      { id: 'example-gchat-project', number: '123456789012', displayName: 'Example Chat' }
+    ]
+
+    // 1. Signed-out: hides manual Project ID input, shows Sign in with Google, snaps to dropdown after sign-in.
+    const signedOutSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudSignedInAccount: null,
+      projects: [],
+      selectedProjectId: null,
+      preflight: { state: 'idle' as const, authMode: 'keyless' as const, summary: 'Select a bot and project' }
+    }
+    const soApi = makeMockFrameApi(signedOutSnap, {
+      'ui.gcloudSignIn': async () => ({
+        ...signedOutSnap,
+        gcloudSignedInAccount: 'alex@example.com',
+        projects: loadedProjects,
+        inlineFeedback: { tone: 'success' as const, text: 'Signed in as alex@example.com' }
+      })
+    })
+    const soHandle = mountPanel(doc.body as unknown as HTMLElement, soApi.api)
+    try {
+      await flush()
+      assert.equal(doc.querySelector('#og-manual-proj'), null)
+      assert.equal(doc.querySelector('#og-proj-select'), null)
+      const signInBtn = doc.querySelector('[data-focus-id="setup-signin-btn"]')!
+      assert.ok(signInBtn.textContent.includes('Sign in with Google'))
+      assert.ok(doc.body.textContent.includes('Sign in to Google Cloud first.'))
+      signInBtn.click()
+      await flush()
+      assert.ok(soApi.calls.some((c) => c.name === 'ui.gcloudSignIn'))
+      assert.ok(doc.querySelector('#og-proj-select'))
+      assert.equal(doc.querySelector('#og-manual-proj'), null)
+      assert.ok(doc.querySelector('[data-focus-id="setup-switch-account"]'))
+    } finally {
+      soHandle.dispose()
+    }
+
+    // 2. Expired session: shows Expired badge + Sign in again, hides manual Project ID input, restores dropdown on sign-in.
+    const expiredSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudSignedInAccount: 'alex@example.com',
+      projects: [],
+      selectedProjectId: null,
+      preflight: {
+        state: 'signed-out' as const,
+        authMode: 'keyless' as const,
+        summary: 'Google Cloud session expired. Sign in again to list projects.'
+      }
+    }
+    const exApi = makeMockFrameApi(expiredSnap, {
+      'ui.gcloudSignIn': async () => ({
+        ...expiredSnap,
+        projects: loadedProjects,
+        preflight: { state: 'idle' as const, authMode: 'keyless' as const, summary: 'Select a project' },
+        inlineFeedback: { tone: 'success' as const, text: 'Signed in as alex@example.com' }
+      })
+    })
+    const exHandle = mountPanel(doc.body as unknown as HTMLElement, exApi.api)
+    try {
+      await flush()
+      assert.equal(doc.querySelector('#og-manual-proj'), null)
+      assert.ok(doc.body.textContent.includes('Expired'))
+      const retryBtn = doc.querySelector('[data-focus-id="setup-signin-btn"]')!
+      assert.ok(retryBtn.textContent.includes('Sign in again'))
+      retryBtn.click()
+      await flush()
+      assert.ok(doc.querySelector('#og-proj-select'))
+      assert.equal(doc.querySelector('#og-manual-proj'), null)
+    } finally {
+      exHandle.dispose()
+    }
+
+    // 3. Signed-in with projects: shows dropdown + Switch button.
+    const readyApi = makeMockFrameApi(getScenarioSnapshot('setup-step1'))
+    const readyHandle = mountPanel(doc.body as unknown as HTMLElement, readyApi.api)
+    try {
+      await flush()
+      assert.ok(doc.querySelector('#og-proj-select'))
+      const sw = doc.querySelector('[data-focus-id="setup-switch-account"]')!
+      assert.equal(sw.getAttribute('aria-label'), 'Switch Google account')
+    } finally {
+      readyHandle.dispose()
+    }
+
+    // 4. Missing gcloud CLI: shows install guide + Check again, hides manual Project ID and Sign in button.
+    const missingCliSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudSignedInAccount: null,
+      projects: [],
+      selectedProjectId: null,
+      preflight: {
+        state: 'error' as const,
+        authMode: 'keyless' as const,
+        summary: 'Google Cloud CLI (gcloud) is not installed.'
+      }
+    }
+    const cliApi = makeMockFrameApi(missingCliSnap)
+    const cliHandle = mountPanel(doc.body as unknown as HTMLElement, cliApi.api)
+    try {
+      await flush()
+      assert.ok(doc.body.textContent.includes('Google Cloud CLI required'))
+      assert.ok(doc.body.textContent.includes('Install Google Cloud CLI first.'))
+      assert.equal(doc.querySelector('#og-manual-proj'), null)
+      assert.equal(doc.querySelector('[data-focus-id="setup-signin-btn"]'), null)
+      assert.ok(doc.querySelector('[data-focus-id="setup-install-gcloud"]'))
+      assert.ok(doc.querySelector('[data-focus-id="setup-recheck-gcloud"]'))
+    } finally {
+      cliHandle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})

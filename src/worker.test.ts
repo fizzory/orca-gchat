@@ -864,3 +864,73 @@ test('worker buildLiveUiSnapshot omits duplicate-name botId fallback, deduplicat
     await worker.deactivate()
   }
 })
+
+test('worker refreshDiscovery surfaces expired gcloud session as signed-out and ui.gcloudSignIn restores project list', async () => {
+  let signedIn = false
+  const fakeGcloudBin = '/mock-bin/gcloud'
+  main.setRuntimeDepsForTest({
+    env: () => ({ PATH: '/usr/bin:/bin' }),
+    loadChildProcess: async () => ({
+      exists: (p) => p === fakeGcloudBin,
+      execFile: async (_bin, args) => {
+        const joined = args.join(' ')
+        if (joined.startsWith('auth list')) {
+          return {
+            ok: true,
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([{ account: 'alex@example.com', status: 'ACTIVE' }])
+          }
+        }
+        if (joined.startsWith('auth login')) {
+          signedIn = true
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: '',
+            stderr: 'You are now logged in as [alex@example.com].\n'
+          }
+        }
+        if (joined.startsWith('projects list')) {
+          if (!signedIn) {
+            return {
+              ok: false,
+              exitCode: 1,
+              stdout: '',
+              stderr: 'ERROR: (gcloud.projects.list) There was a problem refreshing your current auth tokens: Reauthentication failed.'
+            }
+          }
+          return {
+            ok: true,
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([
+              { projectId: 'example-gchat-project', projectNumber: '123456789012', name: 'Example Chat' }
+            ])
+          }
+        }
+        return { ok: true, exitCode: 0, stderr: '', stdout: '{}' }
+      }
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    settings: { gcloudBinPath: fakeGcloudBin }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expired = await worker.request('ui.refreshDiscovery')
+    assert.equal(expired.gcloudSignedInAccount, 'alex@example.com')
+    assert.equal(expired.projects.length, 0)
+    assert.equal(expired.preflight.state, 'signed-out')
+
+    const restored = await worker.request('ui.gcloudSignIn')
+    assert.equal(restored.gcloudSignedInAccount, 'alex@example.com')
+    assert.equal(restored.projects.length, 1)
+    assert.equal(restored.projects[0].id, 'example-gchat-project')
+    assert.equal(restored.preflight.state, 'idle')
+  } finally {
+    await worker.deactivate()
+  }
+})
