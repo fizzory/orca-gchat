@@ -3688,8 +3688,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       tone: 'warning',
       text:
         feedbackNotes.length > 0
-          ? `Imported paused from himmes. ${feedbackNotes.join(' ')} Choose Coexist or Take over.`
-          : 'Imported paused from himmes. Choose Coexist or Take over.'
+          ? `Imported from himmes (paused). ${feedbackNotes.join(' ')} Choose Coexist or Take over.`
+          : 'Imported from himmes (paused). Choose Coexist or Take over.'
     }
     return commitLive(rt)
   })

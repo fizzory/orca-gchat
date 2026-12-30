@@ -7,7 +7,7 @@ import {
   formatBotCounts,
   formatCountdown,
   formatRelativeTime,
-  getBotMetaSummary,
+  getBotMetaStatus,
   hasConnectionAttention,
   isConsolePendingLocked,
   isHimmesListenerLocked,
@@ -37,7 +37,8 @@ test('buildBotSections orders paired bots before unpaired bots and isolates rout
   assert.equal(helperSec.allowedUsers[0].user.isOwner, true)
   assert.equal(helperSec.threads[0].id, 'thr-2')
   assert.equal(helperSec.synthesized, false)
-  assert.equal(getBotMetaSummary(helperSec), 'Local · Online · 1\u00a0chat · 1\u00a0thread')
+  assert.equal(getBotMetaStatus(helperSec), 'Online')
+  assert.equal(formatBotCounts(helperSec.routeCount, helperSec.threadCount), '1\u00a0chat · 1\u00a0thread')
 
   const opsSec = sections[1]
   assert.equal(opsSec.routeCount, 1)
@@ -198,7 +199,8 @@ test('shouldCollapseHowToAsk, formatRelativeTime, formatCountdown, attention bad
   const pausedSnap = getScenarioSnapshot('connected')
   pausedSnap.bots[0] = { ...pausedSnap.bots[0], paused: true }
   const pausedHelper = buildBotSections(pausedSnap).find((s) => s.bot.id === 'bot-helper')!
-  assert.equal(getBotMetaSummary(pausedHelper), 'Local · Paused · 1\u00a0chat · 1\u00a0thread')
+  assert.equal(getBotMetaStatus(pausedHelper), 'Paused')
+  assert.equal(formatBotCounts(pausedHelper.routeCount, pausedHelper.threadCount), '1\u00a0chat · 1\u00a0thread')
 
   // Unicode initials preserved for non-Latin bot names (CODEX-39).
   const uniSnap = getScenarioSnapshot('connected')
