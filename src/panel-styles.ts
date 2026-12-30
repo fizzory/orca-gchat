@@ -524,6 +524,13 @@ legend {
   font-size: 12px;
 }
 
+.og-account-btn {
+  inline-size: 100%;
+  justify-content: space-between;
+  text-align: start;
+  font-weight: 500;
+}
+
 .og-icon-btn {
   display: inline-flex;
   align-items: center;

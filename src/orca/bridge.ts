@@ -190,7 +190,9 @@ function searchPathCandidates(
   for (const dir of pathValue.split(sep)) {
     const trimmed = dir.trim()
     if (!trimmed) continue
-    const candidate = `${trimmed.replace(/\/+$/, '')}/${name}`
+    const cleanDir = trimmed.replace(/[\\/]+$/, '')
+    const joiner = platform === 'win32' && cleanDir.includes('\\') ? '\\' : '/'
+    const candidate = `${cleanDir}${joiner}${name}`
     if (exists(candidate)) return candidate
   }
   return null
@@ -241,14 +243,41 @@ export function resolveGcloudBinary(
       ? { resolved: candidate, source: 'settings.gcloudBinPath' }
       : { resolved: null, source: `settings.gcloudBinPath missing: ${candidate}` }
   }
-  const fromPath = searchPathCandidates('gcloud', env.PATH, platform, exists)
-  if (fromPath) return { resolved: fromPath, source: 'PATH' }
-  const home = env.HOME?.trim()
-  const wellKnown = [
-    '/opt/homebrew/bin/gcloud',
-    '/usr/local/bin/gcloud',
-    ...(home ? [`${home}/google-cloud-sdk/bin/gcloud`] : [])
-  ]
+  const pathEnv = env.PATH ?? env.Path
+  const pathNames = platform === 'win32' ? ['gcloud.cmd', 'gcloud.exe', 'gcloud'] : ['gcloud']
+  for (const name of pathNames) {
+    const fromPath = searchPathCandidates(name, pathEnv, platform, exists)
+    if (fromPath) return { resolved: fromPath, source: 'PATH' }
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim()
+  const wellKnown: string[] = []
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim()
+    const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || 'C:\\Program Files'
+    const programFilesX86 = env['ProgramFiles(x86)']?.trim() || 'C:\\Program Files (x86)'
+    if (localAppData) {
+      const base = localAppData.replace(/[\\/]+$/, '')
+      const joiner = base.includes('\\') ? '\\' : '/'
+      wellKnown.push(
+        `${base}${joiner}Google${joiner}Cloud SDK${joiner}google-cloud-sdk${joiner}bin${joiner}gcloud.cmd`
+      )
+    }
+    for (const pf of [programFiles, programFilesX86]) {
+      const base = pf.replace(/[\\/]+$/, '')
+      const joiner = base.includes('\\') ? '\\' : '/'
+      wellKnown.push(
+        `${base}${joiner}Google${joiner}Cloud SDK${joiner}google-cloud-sdk${joiner}bin${joiner}gcloud.cmd`
+      )
+    }
+  } else {
+    wellKnown.push(
+      '/opt/homebrew/bin/gcloud',
+      '/usr/local/bin/gcloud',
+      '/snap/bin/gcloud',
+      '/usr/lib/google-cloud-sdk/bin/gcloud',
+      ...(home ? [`${home}/google-cloud-sdk/bin/gcloud`] : [])
+    )
+  }
   for (const candidate of wellKnown) {
     if (exists(candidate)) {
       return { resolved: candidate, source: 'well-known' }

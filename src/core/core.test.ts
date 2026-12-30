@@ -1,8 +1,10 @@
 // Offline unit tests for Phase 2 store, turn engine, card clicks, crash recovery, and passive doctor.
 import { assert, test } from 'orca/testing'
+import { AuthError, KeylessImpersonationTokenProvider } from '../gchat/auth'
 import type { PubSubClient, PubSubReceivedMessage } from '../gchat/pubsub'
-import type { ChatMessagePayload, TransportAdapter } from '../gchat/transport'
+import { ChatApiError, type ChatMessagePayload, type TransportAdapter } from '../gchat/transport'
 import type { OrcaBridge } from '../orca/bridge'
+import { GcloudClient } from '../setup/gcloud'
 import { runPassiveDoctor } from './doctor'
 import { ConnectorEngine } from './engine'
 import { ConnectorStore, THREAD_TTL_MS, type StorageLike } from './store'
@@ -61,7 +63,6 @@ function makeFakeTransport(eventsLog: string[]) {
       singleUserBotDm: spaceName.includes('DM')
     }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async (params) => {
       eventsLog.push('transport.postChunked')
       postChunkedCalls.push({
@@ -1248,7 +1249,6 @@ test('engine P1 #11 & P2: preserves placeholderRequestId, resumes partial chunks
     },
     getSpace: async (name) => ({ name, displayName: 'DM', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true }),
     findDirectMessage: async () => null,
-    listSpaces: async () => [],
     postChunked: async (params) => {
       if (failChunkOnce) {
         failChunkOnce = false
@@ -1336,4 +1336,594 @@ test('engine P1 #11 & P2: preserves placeholderRequestId, resumes partial chunks
   assert.equal(afterResume.stage, 'done')
   assert.deepEqual(afterResume.completedChunks, [0, 1])
   await engine.dispose()
+})
+
+test('GCP-03: doctor offers Sign in again when keyless provider is wired to real GcloudClient with expired session', async () => {
+  const gcloud = new GcloudClient({
+    getGcloudBin: async () => '/usr/local/bin/gcloud',
+    exec: {
+      exists: () => true,
+      execFile: async () => ({
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'ERROR: Reauthentication required.'
+      })
+    }
+  })
+  const provider = new KeylessImpersonationTokenProvider({
+    serviceAccountEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com',
+    projectId: 'example-gchat-project',
+    getOperatorAccessToken: (signal) => gcloud.getOperatorAccessToken('operator@example.com', signal)
+  })
+
+  const report = await runPassiveDoctor({
+    connection: {
+      id: 'c1',
+      appDisplayName: '@OpsBot',
+      projectId: 'example-gchat-project',
+      projectNumber: '123456789012',
+      topic: 'projects/example-gchat-project/topics/orca-gchat-events',
+      subscription: 'projects/example-gchat-project/subscriptions/orca-gchat-sub',
+      authMode: 'keyless',
+      markupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+      runtimeSaEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com',
+      operatorAccount: 'operator@example.com',
+      hostMachineLabel: 'this Mac',
+      desiredState: 'running',
+      lastPullAt: Date.now(),
+      lastEventAt: null,
+      totalTurnsCompleted: 0,
+      proactiveReady: true
+    },
+    routes: [],
+    bridge: {
+      listBots: async () => ({ bots: [], unreachableHosts: [] })
+    } as unknown as OrcaBridge,
+    secretsProtection: 'os-keyring',
+    tokenProvider: provider,
+    pubsubClient: {
+      testConsumePermission: async () => ({ status: 'error', detail: 'auth expired' })
+    } as unknown as PubSubClient,
+    transport: makeFakeTransport([]).transport,
+    loopTelemetry: {
+      running: true,
+      subscription: 'projects/example-gchat-project/subscriptions/orca-gchat-sub',
+      lastHealthyPullAt: Date.now(),
+      lastEventAt: null,
+      consecutiveErrors: 0,
+      lastError: null
+    }
+  })
+
+  const authItem = report.items.find((i) => i.id === 'auth')
+  assert.equal(authItem?.status, 'fail')
+  assert.equal(authItem?.fixAction, 'signin')
+  assert.equal(authItem?.fixLabel, 'Sign in again')
+})
+
+test('GCP-15 & GCP-26: doctor invalidates cached tokens, reports empty subscription, loop restart-listener, sa-key replace-key, and membership 401/403/429', async () => {
+  const invalidatedScopes: string[] = []
+  let cachedValid = true
+  const baseConn = {
+    id: 'c1',
+    appDisplayName: '@OpsBot',
+    projectId: 'example-gchat-project',
+    projectNumber: '123456789012',
+    topic: 'projects/example-gchat-project/topics/orca-gchat-events',
+    subscription: 'projects/example-gchat-project/subscriptions/orca-gchat-sub',
+    authMode: 'sa-key' as const,
+    markupSyntax: 'MARKUP_SYNTAX_MARKDOWN' as const,
+    runtimeSaEmail: 'orca-gchat-bot@example-gchat-project.iam.gserviceaccount.com',
+    operatorAccount: null,
+    hostMachineLabel: 'this Mac',
+    desiredState: 'running' as const,
+    lastPullAt: Date.now(),
+    lastEventAt: null,
+    totalTurnsCompleted: 0,
+    proactiveReady: true
+  }
+  const route = {
+    id: 'r1',
+    connectionId: 'c1',
+    mode: 'space' as const,
+    spaceName: 'spaces/S1',
+    spaceLabel: '#ops',
+    botId: 'b1',
+    botName: 'OpsBot',
+    environment: null,
+    hostLabel: 'Local',
+    hostOnline: true,
+    allowedUsers: [{ id: 'users/1', name: 'Owner', email: 'owner@example.com', isOwner: true }]
+  }
+  const okBridge = {
+    listBots: async () => ({
+      bots: [{ id: 'b1', name: 'OpsBot', agent: 'codex', paused: false, environment: null, hostLabel: 'Local', online: true, specialty: null }],
+      unreachableHosts: []
+    })
+  } as unknown as OrcaBridge
+
+  // 1. Revoked-but-cached SA key must be invalidated before check -> fails with replace-key; loop errors offer restart-listener; membership 429 is warn (not "Re-add").
+  const report1 = await runPassiveDoctor({
+    connection: baseConn,
+    routes: [route],
+    bridge: okBridge,
+    secretsProtection: 'os-keyring',
+    tokenProvider: {
+      invalidate: (scope?: string) => {
+        if (scope) invalidatedScopes.push(scope)
+        cachedValid = false
+      },
+      getAccessToken: async () => {
+        if (cachedValid) return 'stale-cached-token'
+        throw new AuthError('token_exchange_failed', 'HTTP 400 invalid_grant', 400)
+      },
+      getMode: () => 'sa-key',
+      getPrincipalEmail: () => baseConn.runtimeSaEmail
+    },
+    pubsubClient: {
+      testConsumePermission: async () => ({
+        status: 'denied',
+        detail: 'Subscription may be missing/deleted or this credential lacks pubsub.subscriptions.consume permission.'
+      })
+    } as unknown as PubSubClient,
+    transport: {
+      ...makeFakeTransport([]).transport,
+      getSpace: async () => {
+        throw new ChatApiError(429, 'rate limited')
+      }
+    },
+    loopTelemetry: {
+      running: true,
+      subscription: baseConn.subscription,
+      lastHealthyPullAt: Date.now() - 60_000,
+      lastEventAt: null,
+      consecutiveErrors: 3,
+      lastError: 'HTTP 403'
+    }
+  })
+
+  assert.equal(invalidatedScopes.length, 2)
+  const auth1 = report1.items.find((i) => i.id === 'auth')
+  assert.equal(auth1?.status, 'fail')
+  assert.equal(auth1?.fixAction, 'replace-key')
+  assert.equal(auth1?.fixLabel, 'Replace key')
+
+  const pubsub1 = report1.items.find((i) => i.id === 'pubsub')
+  assert.equal(pubsub1?.status, 'fail')
+  assert.ok(pubsub1?.detail.toLowerCase().includes('missing/deleted'))
+
+  const loop1 = report1.items.find((i) => i.id === 'loop')
+  assert.equal(loop1?.status, 'warn')
+  assert.equal(loop1?.fixAction, 'restart-listener')
+  assert.equal(loop1?.fixLabel, 'Restart listener')
+
+  const mem429 = report1.items.find((i) => i.id === 'membership')
+  assert.equal(mem429?.status, 'warn')
+  assert.ok(!mem429?.detail.includes('Re-add the app'))
+
+  // 2. Membership 403 says "Re-add the app", and stopped loop offers restart-listener.
+  const report403 = await runPassiveDoctor({
+    connection: baseConn,
+    routes: [route],
+    bridge: okBridge,
+    secretsProtection: 'os-keyring',
+    tokenProvider: {
+      invalidate: () => {},
+      getAccessToken: async () => 'ok-tok',
+      getMode: () => 'sa-key',
+      getPrincipalEmail: () => baseConn.runtimeSaEmail
+    },
+    pubsubClient: {
+      testConsumePermission: async () => ({ status: 'granted', detail: 'ok' })
+    } as unknown as PubSubClient,
+    transport: {
+      ...makeFakeTransport([]).transport,
+      getSpace: async () => {
+        throw new ChatApiError(403, 'forbidden')
+      }
+    },
+    loopTelemetry: null
+  })
+  const mem403 = report403.items.find((i) => i.id === 'membership')
+  assert.equal(mem403?.status, 'fail')
+  assert.ok(mem403?.detail.includes('Re-add the app in Google Chat'))
+  assert.equal(report403.items.find((i) => i.id === 'loop')?.fixAction, 'restart-listener')
+
+  // 3. Membership 401 offers signin.
+  const report401 = await runPassiveDoctor({
+    connection: { ...baseConn, authMode: 'keyless', operatorAccount: 'operator@example.com' },
+    routes: [route],
+    bridge: okBridge,
+    secretsProtection: 'os-keyring',
+    tokenProvider: {
+      invalidate: () => {},
+      getAccessToken: async () => 'ok-tok',
+      getMode: () => 'keyless',
+      getPrincipalEmail: () => baseConn.runtimeSaEmail
+    },
+    pubsubClient: {
+      testConsumePermission: async () => ({ status: 'granted', detail: 'ok' })
+    } as unknown as PubSubClient,
+    transport: {
+      ...makeFakeTransport([]).transport,
+      getSpace: async () => {
+        throw new ChatApiError(401, 'unauthorized')
+      }
+    },
+    loopTelemetry: {
+      running: true,
+      subscription: baseConn.subscription,
+      lastHealthyPullAt: Date.now(),
+      lastEventAt: null,
+      consecutiveErrors: 0,
+      lastError: null
+    }
+  })
+  const mem401 = report401.items.find((i) => i.id === 'membership')
+  assert.equal(mem401?.status, 'fail')
+  assert.equal(mem401?.fixAction, 'signin')
+  assert.equal(mem401?.fixLabel, 'Sign in again')
+})
+
+test('GCP-22: paused connection never ACKs messages after pairing is cancelled or expired', async () => {
+  const store = new ConnectorStore(makeMemoryStorage())
+  await store.update((s) => {
+    s.connection = {
+      id: 'c1',
+      appDisplayName: '@OpsBot',
+      projectId: 'example-gchat-project',
+      projectNumber: '123456789012',
+      topic: 'projects/example-gchat-project/topics/t',
+      subscription: 'projects/example-gchat-project/subscriptions/s',
+      authMode: 'keyless',
+      markupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+      runtimeSaEmail: 'sa@example-gchat-project.iam.gserviceaccount.com',
+      operatorAccount: 'owner@example.com',
+      hostMachineLabel: 'this Mac',
+      desiredState: 'paused',
+      lastPullAt: null,
+      lastEventAt: null,
+      totalTurnsCompleted: 0,
+      proactiveReady: true
+    }
+    s.routes = [
+      {
+        id: 'r1',
+        connectionId: 'c1',
+        mode: 'dm',
+        spaceName: 'spaces/DM1',
+        spaceLabel: 'DM',
+        botId: 'b1',
+        botName: 'OpsBot',
+        environment: null,
+        hostLabel: 'Local',
+        hostOnline: true,
+        allowedUsers: [{ id: 'users/1', name: 'Owner', email: 'owner@example.com', isOwner: true }]
+      }
+    ]
+  })
+
+  let pairingActive = false
+  const engine = new ConnectorEngine({
+    store,
+    bridge: {} as unknown as OrcaBridge,
+    createPubSubClient: async () => ({}) as PubSubClient,
+    createTransport: async () => makeFakeTransport([]).transport,
+    pairing: {
+      isActive: () => pairingActive,
+      tryMatch: async (evt) => evt.text === 'ORCA-9X2K'
+    }
+  })
+
+  const acked: string[] = []
+  const controls = {
+    ack: async (ids: readonly string[]) => {
+      acked.push(...ids)
+    },
+    extendLease: async () => {}
+  }
+
+  const normalMsg = msgPayload(
+    {
+      chat: {
+        user: { name: 'users/1', displayName: 'Owner', type: 'HUMAN' },
+        space: { name: 'spaces/DM1', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
+        messagePayload: {
+          message: { name: 'spaces/DM1/messages/M1', sender: { name: 'users/1', type: 'HUMAN' }, text: 'hello while paused' }
+        }
+      }
+    },
+    'pm-paused-1',
+    'ack-paused-1'
+  )
+
+  // Pairing cancelled/expired (inactive) while paused -> message MUST NOT be ACKed.
+  await engine.handleBatch('c1', [normalMsg], controls)
+  assert.deepEqual(acked, [])
+
+  // Pairing active while paused: non-matching message stays un-ACKed, matching code IS ACKed.
+  pairingActive = true
+  const pairMsg = msgPayload(
+    {
+      chat: {
+        user: { name: 'users/1', displayName: 'Owner', type: 'HUMAN' },
+        space: { name: 'spaces/DM1', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
+        messagePayload: {
+          message: { name: 'spaces/DM1/messages/M2', sender: { name: 'users/1', type: 'HUMAN' }, text: 'ORCA-9X2K' }
+        }
+      }
+    },
+    'pm-paused-pair',
+    'ack-paused-pair'
+  )
+  await engine.handleBatch('c1', [normalMsg, pairMsg], controls)
+  assert.deepEqual(acked, ['ack-paused-pair'])
+})
+
+test('GCP-23: coexist route with empty allowedUsers sends no unauthorized reply', async () => {
+  const store = new ConnectorStore(makeMemoryStorage())
+  await store.update((s) => {
+    s.connection = {
+      id: 'c1',
+      appDisplayName: '@OpsBot',
+      projectId: 'example-gchat-project',
+      projectNumber: '123456789012',
+      topic: 'projects/example-gchat-project/topics/t',
+      subscription: 'projects/example-gchat-project/subscriptions/s',
+      authMode: 'sa-key',
+      markupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+      runtimeSaEmail: 'sa@example-gchat-project.iam.gserviceaccount.com',
+      operatorAccount: null,
+      hostMachineLabel: 'this Mac',
+      desiredState: 'running',
+      lastPullAt: null,
+      lastEventAt: null,
+      totalTurnsCompleted: 0,
+      proactiveReady: true
+    }
+    s.routes = [
+      {
+        id: 'r-coexist',
+        connectionId: 'c1',
+        mode: 'space',
+        spaceName: 'spaces/COEXIST',
+        spaceLabel: 'Coexist Space',
+        botId: 'b1',
+        botName: 'OpsBot',
+        environment: null,
+        hostLabel: 'Local',
+        hostOnline: true,
+        allowedUsers: []
+      },
+      {
+        id: 'r-paired',
+        connectionId: 'c1',
+        mode: 'space',
+        spaceName: 'spaces/PAIRED',
+        spaceLabel: 'Paired Space',
+        botId: 'b1',
+        botName: 'OpsBot',
+        environment: null,
+        hostLabel: 'Local',
+        hostOnline: true,
+        allowedUsers: [{ id: 'users/1', name: 'Owner', email: 'owner@example.com', isOwner: true }]
+      }
+    ]
+  })
+
+  const fake = makeFakeTransport([])
+  const engine = new ConnectorEngine({
+    store,
+    bridge: {} as unknown as OrcaBridge,
+    createPubSubClient: async () => ({}) as PubSubClient,
+    createTransport: async () => fake.transport
+  })
+
+  const controls = { ack: async () => {}, extendLease: async () => {} }
+  const mentionIn = (spaceName: string, id: string) =>
+    msgPayload(
+      {
+        chat: {
+          user: { name: 'users/99', displayName: 'Teammate', type: 'HUMAN' },
+          space: { name: spaceName, type: 'SPACE' },
+          messagePayload: {
+            message: {
+              name: `${spaceName}/messages/${id}`,
+              thread: { name: `${spaceName}/threads/T1` },
+              sender: { name: 'users/99', type: 'HUMAN' },
+              text: '@OpsBot help',
+              argumentText: ' help',
+              annotations: [{ type: 'USER_MENTION', userMention: { user: { type: 'BOT' } } }]
+            }
+          }
+        }
+      },
+      `pm-${id}`,
+      `ack-${id}`
+    )
+
+  await engine.handleBatch('c1', [mentionIn('spaces/COEXIST', '1')], controls)
+  assert.equal(fake.created.length, 0)
+
+  // Paired Space with non-empty allowedUsers still notifies unauthorized sender.
+  await engine.handleBatch('c1', [mentionIn('spaces/PAIRED', '2')], controls)
+  assert.equal(fake.created.length, 1)
+  assert.ok(fake.created[0].body.text?.includes('not authorized'))
+})
+
+test('GCP-38: engine separates DM check failure from non-bot DM, retries staged placeholders, and fails permanent 403/404 turns', async () => {
+  const store = new ConnectorStore(makeMemoryStorage())
+  await store.update((s) => {
+    s.connection = {
+      id: 'c1',
+      appDisplayName: '@OpsBot',
+      projectId: 'example-gchat-project',
+      projectNumber: '123456789012',
+      topic: 'projects/example-gchat-project/topics/t',
+      subscription: 'projects/example-gchat-project/subscriptions/s',
+      authMode: 'keyless',
+      markupSyntax: 'MARKUP_SYNTAX_MARKDOWN',
+      runtimeSaEmail: 'sa@example-gchat-project.iam.gserviceaccount.com',
+      operatorAccount: 'owner@example.com',
+      hostMachineLabel: 'this Mac',
+      desiredState: 'running',
+      lastPullAt: null,
+      lastEventAt: null,
+      totalTurnsCompleted: 0,
+      proactiveReady: true
+    }
+    s.routes = [
+      {
+        id: 'r-dm',
+        connectionId: 'c1',
+        mode: 'dm',
+        spaceName: 'spaces/DM_CHECK',
+        spaceLabel: 'DM',
+        botId: 'b1',
+        botName: 'OpsBot',
+        environment: null,
+        hostLabel: 'Local',
+        hostOnline: true,
+        allowedUsers: [{ id: 'users/1', name: 'Owner', email: 'owner@example.com', isOwner: true }]
+      }
+    ]
+  })
+
+  const logs: string[] = []
+  let dmMode: 'auth_fail' | 'not_dm' | 'ok' = 'auth_fail'
+  let placeholderMode: 'transient_fail' | 'perm_403' | 'ok' = 'transient_fail'
+  const seenPlaceholderReqIds: string[] = []
+
+  const transport: TransportAdapter = {
+    createMessage: async (spaceName, body, opts) => {
+      if (opts?.requestId) seenPlaceholderReqIds.push(opts.requestId)
+      if (placeholderMode === 'transient_fail') {
+        throw new AuthError('reauth_required', 'session expired', 401)
+      }
+      if (placeholderMode === 'perm_403') {
+        throw new ChatApiError(403, 'app removed from space')
+      }
+      return { name: `${spaceName}/messages/PH_OK`, threadName: null, text: body.text ?? '' }
+    },
+    patchMessage: async (name, body) => ({ name, threadName: null, text: body.text ?? '' }),
+    getSpace: async (spaceName) => {
+      if (dmMode === 'auth_fail') {
+        throw new AuthError('reauth_required', 'Google Cloud session expired', 401)
+      }
+      return {
+        name: spaceName,
+        displayName: 'DM',
+        spaceType: 'DIRECT_MESSAGE',
+        singleUserBotDm: dmMode === 'ok'
+      }
+    },
+    findDirectMessage: async () => null,
+    postChunked: async (params) => {
+      await params.onChunkDone?.(0, params.placeholderMessageName ?? 'spaces/DM_CHECK/messages/R1')
+      return { threadName: null, messageNames: ['spaces/DM_CHECK/messages/R1'] }
+    }
+  }
+
+  const engine = new ConnectorEngine({
+    store,
+    bridge: {
+      launchBotChat: async () => ({ sessionId: 'chat-dm', requestId: null, folderId: 'folder:1' }),
+      sendToBotChat: async () => ({
+        requestId: 'req-dm',
+        preSendBoundary: { count: 0, lastTextHash: null, limited: false, tailFingerprints: [] }
+      }),
+      waitForTurn: async () => ({ status: 'done', turn: 'own', outcome: 'success' }),
+      readBotReply: async () => ({ status: 'ok', text: 'Recovered reply', noReply: false })
+    } as unknown as OrcaBridge,
+    createPubSubClient: async () => ({}) as PubSubClient,
+    createTransport: async () => transport,
+    onLog: (m) => logs.push(m)
+  })
+
+  const acked: string[] = []
+  const controls = {
+    ack: async (ids: readonly string[]) => {
+      acked.push(...ids)
+    },
+    extendLease: async () => {}
+  }
+
+  const dmWithoutFlag = (id: string, text: string) =>
+    msgPayload(
+      {
+        chat: {
+          user: { name: 'users/1', displayName: 'Owner', type: 'HUMAN' },
+          space: { name: 'spaces/DM_CHECK', type: 'DIRECT_MESSAGE' },
+          messagePayload: {
+            message: { name: `spaces/DM_CHECK/messages/${id}`, sender: { name: 'users/1', type: 'HUMAN' }, text }
+          }
+        }
+      },
+      `pm-${id}`,
+      `ack-${id}`
+    )
+
+  // 1. DM check auth failure -> NOT ACKed and logged.
+  await engine.handleBatch('c1', [dmWithoutFlag('M_AUTH', 'hello')], controls)
+  assert.deepEqual(acked, [])
+  assert.ok(logs.some((l) => l.includes('dm verification failed')))
+
+  // 2. Confirmed non-bot DM -> ACKed and ignored without staging.
+  dmMode = 'not_dm'
+  await engine.handleBatch('c1', [dmWithoutFlag('M_NOT_DM', 'group dm')], controls)
+  assert.deepEqual(acked, ['ack-M_NOT_DM'])
+  assert.equal(Object.keys((await store.load()).dedupJournal).length, 0)
+
+  // 3. Verified DM with transient placeholder error -> stays staged with saved placeholderRequestId, then recovers on retry!
+  await store.update((s) => {
+    s.dedupJournal.d_retry = {
+      dedupKey: 'd_retry',
+      connectionId: 'c1',
+      routeId: 'r-dm',
+      conversationKey: 'conv-retry',
+      spaceName: 'spaces/DM_CHECK',
+      threadName: null,
+      senderId: 'users/1',
+      senderName: 'Owner',
+      userText: 'retry me',
+      turnToken: 't-r1',
+      stage: 'staged',
+      updatedAt: Date.now()
+    }
+  })
+  await engine.recoverIncompleteTurns('c1')
+  await new Promise((r) => setTimeout(r, 40))
+  const afterTransient = (await store.load()).dedupJournal.d_retry
+  assert.equal(afterTransient.stage, 'staged')
+  assert.equal(afterTransient.placeholderRequestId, 'ph-t-r1')
+
+  placeholderMode = 'ok'
+  await engine.recoverIncompleteTurns('c1')
+  await new Promise((r) => setTimeout(r, 50))
+  const afterRetry = (await store.load()).dedupJournal.d_retry
+  assert.equal(afterRetry.stage, 'done')
+  assert.deepEqual(seenPlaceholderReqIds, ['ph-t-r1', 'ph-t-r1'])
+
+  // 4. Permanent 403 on placeholder -> transitions to stage='failed' instead of looping forever.
+  placeholderMode = 'perm_403'
+  await store.update((s) => {
+    s.dedupJournal.d_perm = {
+      dedupKey: 'd_perm',
+      connectionId: 'c1',
+      routeId: 'r-dm',
+      conversationKey: 'conv-perm',
+      spaceName: 'spaces/DM_CHECK',
+      threadName: null,
+      senderId: 'users/1',
+      senderName: 'Owner',
+      userText: 'perm fail',
+      turnToken: 't-p1',
+      stage: 'staged',
+      updatedAt: Date.now()
+    }
+  })
+  await engine.recoverIncompleteTurns('c1')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal((await store.load()).dedupJournal.d_perm.stage, 'failed')
 })

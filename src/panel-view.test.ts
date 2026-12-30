@@ -9,6 +9,7 @@ import {
   formatRelativeTime,
   getBotMetaSummary,
   hasConnectionAttention,
+  isConsolePendingLocked,
   isHimmesListenerLocked,
   resolveFocusedBotId,
   shouldCollapseHowToAsk
@@ -182,6 +183,16 @@ test('shouldCollapseHowToAsk, formatRelativeTime, formatCountdown, attention bad
 
   assert.equal(isHimmesListenerLocked(getScenarioSnapshot('connected')), false)
   assert.equal(isHimmesListenerLocked(getScenarioSnapshot('import-himmes-paused')), true)
+
+  const consolePendingSnap = getScenarioSnapshot('connected-paused')
+  consolePendingSnap.connection = { ...consolePendingSnap.connection!, consolePending: true }
+  assert.equal(isConsolePendingLocked(consolePendingSnap), true)
+  assert.equal(isConsolePendingLocked(getScenarioSnapshot('connected')), false)
+  assert.equal(hasConnectionAttention(consolePendingSnap), 'warn')
+
+  const credMissingSnap = getScenarioSnapshot('connected-paused')
+  credMissingSnap.connection = { ...credMissingSnap.connection!, credentialMissing: true }
+  assert.equal(hasConnectionAttention(credMissingSnap), 'error')
 
   // Paused online bot shows Paused instead of Online (CODEX-24).
   const pausedSnap = getScenarioSnapshot('connected')

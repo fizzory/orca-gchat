@@ -1,6 +1,8 @@
 // Cloud Pub/Sub REST v1 client (unary long-poll) and single pull loop per canonical subscription.
 import {
   AuthError,
+  DEFAULT_HTTP_TIMEOUT_MS,
+  fetchWithTimeout,
   PUBSUB_SCOPE,
   redactErrorBody,
   type FetchLike,
@@ -11,6 +13,9 @@ const PUBSUB_API_BASE = 'https://pubsub.googleapis.com/v1'
 const MAX_ACK_IDS_PER_CALL = 100
 const MIN_BACKOFF_MS = 1_000
 const MAX_BACKOFF_MS = 30_000
+const PERMANENT_ERROR_BASE_BACKOFF_MS = 30_000
+const MAX_PERMANENT_ERROR_BACKOFF_MS = 300_000 // 5 minutes
+const DEFAULT_PULL_TIMEOUT_MS = 45_000
 
 export type PubSubReceivedMessage = {
   ackId: string
@@ -50,44 +55,61 @@ export function isValidSubscriptionPath(subscription: string): boolean {
 export type PubSubClientOptions = {
   tokenProvider: TokenProvider
   fetchImpl?: FetchLike
+  pullTimeoutMs?: number
+  rpcTimeoutMs?: number
 }
 
 export class PubSubClient {
   private readonly tokenProvider: TokenProvider
   private readonly fetchImpl: FetchLike
+  private readonly pullTimeoutMs: number
+  private readonly rpcTimeoutMs: number
 
   constructor(options: PubSubClientOptions) {
     this.tokenProvider = options.tokenProvider
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
+    this.pullTimeoutMs = options.pullTimeoutMs ?? DEFAULT_PULL_TIMEOUT_MS
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   }
 
   private async postJson(
     path: string,
     body: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs = this.rpcTimeoutMs
   ): Promise<{ ok: boolean; status: number; text: string }> {
     const token = await this.tokenProvider.getAccessToken(PUBSUB_SCOPE, signal)
-    let res = await this.fetchImpl(`${PUBSUB_API_BASE}/${path}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify(body),
-      signal
-    })
-    if (res.status === 401) {
-      this.tokenProvider.invalidate(PUBSUB_SCOPE)
-      const fresh = await this.tokenProvider.getAccessToken(PUBSUB_SCOPE, signal)
-      res = await this.fetchImpl(`${PUBSUB_API_BASE}/${path}`, {
+    let res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${PUBSUB_API_BASE}/${path}`,
+      {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${fresh}`,
+          authorization: `Bearer ${token}`,
           'content-type': 'application/json'
         },
         body: JSON.stringify(body),
         signal
-      })
+      },
+      timeoutMs
+    )
+    if (res.status === 401) {
+      this.tokenProvider.invalidate(PUBSUB_SCOPE)
+      const fresh = await this.tokenProvider.getAccessToken(PUBSUB_SCOPE, signal)
+      res = await fetchWithTimeout(
+        this.fetchImpl,
+        `${PUBSUB_API_BASE}/${path}`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${fresh}`,
+            'content-type': 'application/json'
+          },
+          body: JSON.stringify(body),
+          signal
+        },
+        timeoutMs
+      )
     }
     return { ok: res.ok, status: res.status, text: await res.text() }
   }
@@ -101,7 +123,8 @@ export class PubSubClient {
     const res = await this.postJson(
       `${subscription}:pull`,
       { maxMessages: Math.max(1, Math.min(maxMessages, 100)) },
-      signal
+      signal,
+      this.pullTimeoutMs
     )
     if (!res.ok) {
       throw new PubSubHttpError(
@@ -223,6 +246,13 @@ export class PubSubClient {
       const perms = Array.isArray(parsed.permissions) ? parsed.permissions : []
       if (perms.includes('pubsub.subscriptions.consume')) {
         return { status: 'granted', detail: 'Subscription consume permission granted.' }
+      }
+      if (perms.length === 0) {
+        return {
+          status: 'denied',
+          detail:
+            'Subscription may be missing/deleted or this credential lacks pubsub.subscriptions.consume permission.'
+        }
       }
       return {
         status: 'denied',
@@ -363,11 +393,23 @@ export class PubSubPullLoop {
         this.emitTelemetry()
         this.opts.onError?.(err)
 
-        // Pause longer when credentials require human re-authentication.
-        const base =
-          err instanceof AuthError && err.code === 'reauth_required'
-            ? MAX_BACKOFF_MS
-            : Math.min(MAX_BACKOFF_MS, MIN_BACKOFF_MS * Math.pow(2, Math.min(this.consecutiveErrors - 1, 5)))
+        // Back off up to 5 minutes on permanent auth/permission failures instead of hammering every 30s.
+        const isPermanentAuthError =
+          (err instanceof AuthError &&
+            (err.code === 'reauth_required' ||
+              err.code === 'invalid_key' ||
+              err.code === 'impersonation_denied' ||
+              err.status === 403)) ||
+          (err instanceof PubSubHttpError && err.status === 403)
+        const base = isPermanentAuthError
+          ? Math.min(
+              MAX_PERMANENT_ERROR_BACKOFF_MS,
+              PERMANENT_ERROR_BASE_BACKOFF_MS * Math.pow(2, Math.min(this.consecutiveErrors - 1, 4))
+            )
+          : Math.min(
+              MAX_BACKOFF_MS,
+              MIN_BACKOFF_MS * Math.pow(2, Math.min(this.consecutiveErrors - 1, 5))
+            )
         const jitter = Math.floor(base * 0.2 * this.random())
         await this.sleep(base + jitter, signal)
       }

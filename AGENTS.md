@@ -4,7 +4,7 @@ Engineering guide for AI coding agents and maintainers working in `fizzory/orca-
 
 ## Overview
 
-`orca-gchat` is an Orca manifest v2 `trusted-worker` + `ui: "components"` plugin (`id: "gchat-bot-connector"`) that connects local and paired remote Orca bots to Google Chat Spaces and 1:1 Direct Messages over Cloud Pub/Sub pull.
+`orca-gchat` is an Orca manifest v2 `trusted-worker` + `ui: "html"` plugin (`id: "gchat-bot-connector"`) that connects local and paired remote Orca bots to Google Chat Spaces and 1:1 Direct Messages over Cloud Pub/Sub pull.
 
 - **Zero external npm runtime dependencies**: Node.js built-ins plus Orca's own `orca`, `orca/worker`, and `orca/testing` modules only (zero external npm packages).
 - **Minimum Orca version**: `>=1.4.276`.
@@ -14,12 +14,13 @@ Engineering guide for AI coding agents and maintainers working in `fizzory/orca-
 
 | Path | Responsibility |
 | --- | --- |
-| `orca-plugin.json` | v2 manifest: 4 capabilities (`storage:own`, `secrets:own`, `settings:own`, `notifications:show`), 1 panel (`gchat`), 3 commands, 1 status bar item. |
+| `orca-plugin.json` | v2 manifest: 4 capabilities (`storage:own`, `secrets:own`, `settings:own`, `notifications:show`), 1 panel (`gchat`, `ui: "html"`), 3 commands, 1 status bar item. |
 | `src/worker.ts` | Worker activation (`export default function activate(orca)`), `orca.panels.handle` RPC handlers, live runtime lifecycle, commands, status bar updates. |
-| `src/panel.tsx` | `ui: "components"` sidebar panel (setup steps, pairing, connected dashboard, diagnostics, migration gate). |
+| `src/panel.ts` | `ui: "html"` sidebar panel (setup steps, pairing, connected bot-focused workspace, Connection settings dialog, diagnostics, migration gate). |
+| `src/panel-view.ts` | Pure panel view-model selectors and formatting helpers. |
+| `src/panel-styles.ts` | Scoped CSS styles built on Orca `--orca-*` theme tokens. |
 | `src/protocol.ts` | Shared snapshot, route, health check, job, and RPC request/response types. |
-| `src/scenarios.ts` | 11 deterministic offline UI scenario snapshots (synthetic fixtures only). |
-| `src/panel.check.ts` | `defineCheck` scenario registrations for `orca plugin check` and `orca plugin shot`. |
+| `src/scenarios.ts` | 11 deterministic offline UI scenario snapshots loaded via `ui.loadScenario` (synthetic fixtures only). |
 | `src/core/store.ts` | Durable state storage, bounded dedup journal, route/thread bindings, pending cards, outbox watermarks. |
 | `src/core/engine.ts` | Single-consumer turn engine, per-session serialization, flat DM vs threaded Space delivery, `/new` and `new chat` resets, chunk recovery, and turn placeholder/chunk IDs (`ph-…`, `ch-…`) reusing saved turn tokens. |
 | `src/core/outbox.ts` | Tunnel-free paired item outbox (`orca-gchat-outbox-v1`), SHA-256 ≤64-char card/request IDs for outbox and `needs_you` items, and read-only `needs_you` mirroring/reconciliation. |
@@ -32,14 +33,15 @@ Engineering guide for AI coding agents and maintainers working in `fizzory/orca-
 | `src/gchat/chunker.ts` | 32,000-byte grapheme-safe and code-fence-safe message chunker. |
 | `src/gchat/cards.ts` | `cardsV2` interactive approval and read-only `needs_you` card builders. |
 | `src/orca/bridge.ts` | Orca CLI bot bridge, verbatim solo-owner prompts, token-free `preSendBoundary` turn isolation, paginated `showBotItem`. |
-| `src/setup/gcloud.ts` | GA `gsuiteaddons` v1 preflight collision guard and provisioning flow. |
+| `src/orca/avatars.ts` | Best-effort runtime local bot avatar reader and deterministic remote monogram fallbacks. |
+| `src/setup/gcloud.ts` | GA `gsuiteaddons` v1 fail-closed preflight collision guard, effective org-policy checks, and provisioning flow. |
 | `src/setup/pairing.ts` | Single-use `ORCA-XXXX` challenge pairing and verified reply gate. |
 | `src/setup/bundle.ts` | Credential-free Setup Profile export/import and paused `himmes` `[chat]` TOML importer. |
-| `infra/terraform/` | Infrastructure-only Terraform (no `google_service_account_key` resources). |
-| `scripts/provision-gchat.sh` | Admin CLI provisioning script outputting a credential-free Setup Profile. |
+| `infra/terraform/` | Infrastructure-only Terraform (explicit `gsuiteaddons` service identity via `google-beta`, non-expiring subscription, optional classic Chat publisher, `serviceUsageConsumer` grant, no `google_service_account_key` resources). |
+| `scripts/provision-gchat.sh` | Admin CLI provisioning script (`--operator`, `--classic-publisher`, stdin `curl -K -` auth, safe JSON encoding, Console fallback checklist) outputting a credential-free Setup Profile. |
 | `docs/` | `ARCHITECTURE.md` and `setup-google-chat.md`. |
 
-Tests sit beside source files (`src/core/core.test.ts`, `src/core/outbox.test.ts`, `src/gchat/gchat.test.ts`, `src/orca/bridge.test.ts`, `src/panel.test.tsx`, `src/setup/setup.test.ts`, `src/worker.test.ts`).
+Tests sit beside source files (`src/core/core.test.ts`, `src/core/outbox.test.ts`, `src/gchat/gchat.test.ts`, `src/orca/avatars.test.ts`, `src/orca/bridge.test.ts`, `src/panel-view.test.ts`, `src/panel.test.ts`, `src/setup/setup.test.ts`, `src/worker.test.ts`).
 
 ## Non-Negotiable Invariants
 
