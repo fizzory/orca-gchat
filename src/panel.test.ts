@@ -415,10 +415,10 @@ function makeTimerHarness() {
 
 function makeMockFrameApi(
   initialSnap: ConnectorUiSnapshot,
-  handlers: Record<string, (input: unknown) => unknown> = {}
+  handlers: Record<string, (input: unknown, options?: { timeoutMs?: number }) => unknown> = {}
 ) {
   let current = initialSnap
-  const calls: Array<{ name: string; input: unknown }> = []
+  const calls: Array<{ name: string; input: unknown; options?: { timeoutMs?: number } }> = []
   const pluginListeners = new Map<string, Array<(payload: unknown) => void>>()
   const frameListeners = new Map<string, Array<(payload: unknown) => void>>()
   const openedUrls: string[] = []
@@ -426,11 +426,11 @@ function makeMockFrameApi(
 
   const api: OrcaFrameApiLike = {
     plugin: {
-      request: async <T>(name: string, input?: unknown): Promise<T> => {
-        calls.push({ name, input })
+      request: async <T>(name: string, input?: unknown, options?: { timeoutMs?: number }): Promise<T> => {
+        calls.push({ name, input, options })
         if (name === 'ui.snapshot') return current as T
         if (handlers[name]) {
-          const out = await handlers[name](input)
+          const out = await handlers[name](input, options)
           if (name.startsWith('ui.') && name !== 'ui.exportProfile' && out && typeof out === 'object' && 'status' in out) {
             current = out as ConnectorUiSnapshot
           }
@@ -1412,14 +1412,15 @@ test('panel Step 1 enforces sign-in first when signed out or expired, then switc
       readyHandle.dispose()
     }
 
-    // 4. Missing gcloud CLI: shows install guide + Check again, hides manual Project ID and Sign in button.
+    // 4. Missing gcloud CLI: detected via preflight.state === 'cli-missing', shows install guide + Check again.
     const missingCliSnap = {
       ...getScenarioSnapshot('setup-step1'),
+      platform: 'darwin',
       gcloudSignedInAccount: null,
       projects: [],
       selectedProjectId: null,
       preflight: {
-        state: 'error' as const,
+        state: 'cli-missing' as const,
         authMode: 'keyless' as const,
         summary: 'Google Cloud CLI (gcloud) is not installed.'
       }
@@ -1429,6 +1430,7 @@ test('panel Step 1 enforces sign-in first when signed out or expired, then switc
     try {
       await flush()
       assert.ok(doc.body.textContent.includes('Google Cloud CLI required'))
+      assert.ok(doc.body.textContent.includes('brew install --cask gcloud-cli'))
       assert.ok(doc.body.textContent.includes('Install Google Cloud CLI first.'))
       assert.equal(doc.querySelector('#og-manual-proj'), null)
       assert.equal(doc.querySelector('[data-focus-id="setup-signin-btn"]'), null)
@@ -1436,6 +1438,626 @@ test('panel Step 1 enforces sign-in first when signed out or expired, then switc
       assert.ok(doc.querySelector('[data-focus-id="setup-recheck-gcloud"]'))
     } finally {
       cliHandle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-10, GCP-32, GCP-46: cli-missing detects state strictly, shows cliErrorReason, per-OS install copy, and OS-neutral wording', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    // 1. state: 'error' with "not installed" text must NOT trigger cli-missing (regex removed).
+    const errorNotCliSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      preflight: {
+        state: 'error' as const,
+        projectId: 'example-gchat-project',
+        authMode: 'sa-key' as const,
+        summary: 'Some backend dependency is not installed.'
+      }
+    }
+    const eApi = makeMockFrameApi(errorNotCliSnap)
+    const eHandle = mountPanel(doc.body as unknown as HTMLElement, eApi.api)
+    try {
+      await flush()
+      assert.equal(doc.body.textContent.includes('Google Cloud CLI required'), false)
+      assert.ok(doc.body.textContent.includes('Some backend dependency is not installed.'))
+    } finally {
+      eHandle.dispose()
+    }
+
+    // 2. cli-missing with cliErrorReason displays exact reason instead of generic install commands.
+    const reasonSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      platform: 'darwin',
+      gcloudSignedInAccount: null,
+      projects: [],
+      selectedProjectId: null,
+      preflight: {
+        state: 'cli-missing' as const,
+        authMode: 'keyless' as const,
+        cliErrorReason: 'Configured gcloudBinPath "/custom/bin/gcloud" does not exist.',
+        summary: 'Google Cloud CLI unavailable'
+      }
+    }
+    const rApi = makeMockFrameApi(reasonSnap)
+    const rHandle = mountPanel(doc.body as unknown as HTMLElement, rApi.api)
+    try {
+      await flush()
+      assert.equal(
+        doc.querySelector('[data-cli-error-reason]')?.textContent,
+        'Configured gcloudBinPath "/custom/bin/gcloud" does not exist.'
+      )
+      assert.equal(doc.body.textContent.includes('brew install'), false)
+    } finally {
+      rHandle.dispose()
+    }
+
+    // 3. Per-OS install copy: linux and win32 (never brew).
+    for (const [os, expectSub] of [
+      ['linux', 'snap install google-cloud-cli'],
+      ['win32', 'Windows installer']
+    ] as const) {
+      const osSnap = {
+        ...getScenarioSnapshot('setup-step1'),
+        platform: os,
+        gcloudSignedInAccount: null,
+        projects: [],
+        selectedProjectId: null,
+        preflight: {
+          state: 'cli-missing' as const,
+          authMode: 'keyless' as const,
+          summary: 'Google Cloud CLI required'
+        }
+      }
+      const oApi = makeMockFrameApi(osSnap)
+      const oHandle = mountPanel(doc.body as unknown as HTMLElement, oApi.api)
+      try {
+        await flush()
+        assert.ok(doc.body.textContent.includes(expectSub), `${os}: expected ${expectSub}`)
+        assert.equal(doc.body.textContent.includes('brew install'), false, `${os}: unexpected brew`)
+      } finally {
+        oHandle.dispose()
+      }
+    }
+
+    // 4. OS-neutral credential store wording on linux vs Keychain on darwin.
+    const linuxConn = { ...getScenarioSnapshot('connected'), platform: 'linux' }
+    const lApi = makeMockFrameApi(linuxConn)
+    const lHandle = mountPanel(doc.body as unknown as HTMLElement, lApi.api, { initialOpenDialog: true })
+    try {
+      await flush()
+      const dlg = doc.querySelector('dialog')!
+      assert.ok(dlg.textContent.includes('Saved in secure credential store'))
+      assert.equal(dlg.textContent.includes('Keychain'), false)
+    } finally {
+      lHandle.dispose()
+    }
+
+    const macConn = { ...getScenarioSnapshot('connected'), platform: 'darwin' }
+    const mApi = makeMockFrameApi(macConn)
+    const mHandle = mountPanel(doc.body as unknown as HTMLElement, mApi.api, { initialOpenDialog: true })
+    try {
+      await flush()
+      const dlg = doc.querySelector('dialog')!
+      assert.ok(dlg.textContent.includes('Saved in Keychain'))
+    } finally {
+      mHandle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-11, GCP-33, GCP-41 (Audit #16): RPC timeouts, loginJob banner/cancel/single-flight, and visible errors for healthFix and toggleListener', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    // 1. Explicit RPC timeouts for selectProject (60_000), startProvision (60_000), and gcloudSignIn (310_000).
+    const s1Snap = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudSignedInAccount: null,
+      projects: [],
+      selectedProjectId: null,
+      preflight: { state: 'signed-out' as const, authMode: 'keyless' as const, summary: 'Sign in' }
+    }
+    const s1Api = makeMockFrameApi(s1Snap, {
+      'ui.gcloudSignIn': () => getScenarioSnapshot('setup-step1')
+    })
+    const s1Handle = mountPanel(doc.body as unknown as HTMLElement, s1Api.api)
+    try {
+      await flush()
+      doc.querySelector('[data-focus-id="setup-signin-btn"]')!.click()
+      await flush()
+      const signInCall = s1Api.calls.find((c) => c.name === 'ui.gcloudSignIn')
+      assert.equal(signInCall?.options?.timeoutMs, 310_000)
+
+      const projSel = doc.querySelector('#og-proj-select')!
+      projSel.value = 'example-sandbox-dev'
+      projSel.dispatchEvent(new FakeEvent('change'))
+      await flush()
+      const selectCall = s1Api.calls.find((c) => c.name === 'ui.selectProject')
+      assert.equal(selectCall?.options?.timeoutMs, 60_000)
+
+      doc.querySelector('[data-focus-id="setup-continue-btn"]')!.click()
+      await flush()
+      const provCall = s1Api.calls.find((c) => c.name === 'ui.startProvision')
+      assert.equal(provCall?.options?.timeoutMs, 60_000)
+    } finally {
+      s1Handle.dispose()
+    }
+
+    // 2. Collision Use existing app also uses 60_000 timeout.
+    const colApi = makeMockFrameApi(getScenarioSnapshot('setup-collision'))
+    const colHandle = mountPanel(doc.body as unknown as HTMLElement, colApi.api)
+    try {
+      await flush()
+      doc.querySelector('[data-focus-id="setup-reuse-app"]')!.click()
+      await flush()
+      const reuseCall = colApi.calls.find((c) => c.name === 'ui.startProvision')
+      assert.equal(reuseCall?.options?.timeoutMs, 60_000)
+    } finally {
+      colHandle.dispose()
+    }
+
+    // 3. loginJob running banner, disabled duplicate sign-in button, and Cancel invoking ui.cancelSignIn.
+    const loginRunningSnap = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudSignedInAccount: null,
+      projects: [],
+      selectedProjectId: null,
+      preflight: { state: 'signed-out' as const, authMode: 'keyless' as const, summary: 'Sign in' },
+      loginJob: { status: 'running' as const, startedAt: 1_798_448_000_000 }
+    }
+    const lrApi = makeMockFrameApi(loginRunningSnap)
+    const lrHandle = mountPanel(doc.body as unknown as HTMLElement, lrApi.api)
+    try {
+      await flush()
+      const banner = doc.querySelector('[data-login-banner]')!
+      assert.ok(banner)
+      assert.ok(banner.textContent.includes('Signing in in your browser…'))
+      const signInBtn = doc.querySelector('[data-focus-id="setup-signin-btn"]')!
+      assert.equal(signInBtn.disabled, true)
+      signInBtn.click()
+      await flush()
+      assert.equal(lrApi.calls.filter((c) => c.name === 'ui.gcloudSignIn').length, 0)
+
+      doc.querySelector('[data-cancel-signin]')!.click()
+      await flush()
+      assert.ok(lrApi.calls.some((c) => c.name === 'ui.cancelSignIn'))
+    } finally {
+      lrHandle.dispose()
+    }
+
+    // 4. ui.healthFix(signin) uses 310_000 timeout, renders Sign in again in workspace, and surfaces errors visibly (GCP-03, GCP-11, GCP-41).
+    let failToggle = true
+    const errApi = makeMockFrameApi(getScenarioSnapshot('connected-check-error'), {
+      'ui.healthFix': () => ({
+        ...getScenarioSnapshot('connected-check-error'),
+        inlineFeedback: { tone: 'danger' as const, text: 'Browser login failed: popup blocked' }
+      }),
+      'ui.toggleListener': () => {
+        if (failToggle) throw new Error('Listener cannot start: missing credentials')
+        return {
+          ...getScenarioSnapshot('connected-check-error'),
+          inlineFeedback: { tone: 'warning' as const, text: 'Listener remained paused due to auth error' }
+        }
+      }
+    })
+    const errHandle = mountPanel(doc.body as unknown as HTMLElement, errApi.api)
+    try {
+      await flush()
+      // Workspace itself shows Sign in again button for fixAction === 'signin'.
+      const wsBtn = doc.querySelector('[data-focus-id="workspace-auth-fix-btn"]')!
+      assert.ok(wsBtn.textContent.includes('Sign in again'))
+      wsBtn.click()
+      await flush()
+      const fixCall = errApi.calls.find((c) => c.name === 'ui.healthFix')
+      assert.equal(fixCall?.options?.timeoutMs, 310_000)
+      // Visible error text in workspace (not only SR live region).
+      assert.ok(doc.querySelector('[data-workspace-auth-fix]')!.textContent.includes('Browser login failed: popup blocked'))
+
+      // Toggle listener thrown error is rendered visibly in header.
+      doc.querySelector('[data-focus-id="top-listener-switch"]')!.click()
+      await flush()
+      assert.ok(doc.querySelector('[data-listener-error]')!.textContent.includes('Listener cannot start: missing credentials'))
+
+      // Toggle listener warning inlineFeedback is also rendered visibly.
+      failToggle = false
+      doc.querySelector('[data-focus-id="top-listener-switch"]')!.click()
+      await flush()
+      assert.ok(doc.querySelector('[data-listener-error]')!.textContent.includes('Listener remained paused due to auth error'))
+    } finally {
+      errHandle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-15, GCP-26, GCP-46: replace-key and restart-listener health fixes show per-action busy labels (never Signing in…)', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    let resolveFix: (() => void) | null = null
+    const snap = getScenarioSnapshot('connected-check-error')
+    snap.health = {
+      checkedAt: 1_798_448_000_000,
+      allPassed: false,
+      items: [
+        { id: 'orca', label: 'Orca CLI & bots', status: 'pass', detail: 'OK' },
+        {
+          id: 'auth',
+          label: 'Service account key revoked',
+          status: 'fail',
+          detail: 'Stored key was rejected by Google.',
+          fixAction: 'replace-key',
+          fixLabel: 'Replace key'
+        },
+        { id: 'pubsub', label: 'Event stream permission', status: 'pass', detail: 'OK' },
+        {
+          id: 'loop',
+          label: 'Listener loop stopped',
+          status: 'fail',
+          detail: 'Pull loop exited unexpectedly.',
+          fixAction: 'restart-listener',
+          fixLabel: 'Restart listener'
+        },
+        { id: 'membership', label: 'Chat membership', status: 'pass', detail: 'OK' }
+      ]
+    }
+    const apiWrap = makeMockFrameApi(snap, {
+      'ui.healthFix': () =>
+        new Promise((resolve) => {
+          resolveFix = () => resolve(snap)
+        })
+    })
+    const handle = mountPanel(doc.body as unknown as HTMLElement, apiWrap.api, { initialOpenDialog: true })
+    try {
+      await flush()
+      const dlg = doc.querySelector('dialog')!
+
+      // Trigger replace-key in auth recovery banner -> busy label must be "Replacing key…", never "Signing in…".
+      const replaceBtn = dlg.querySelector('[data-focus-id="dialog-auth-fix"]')!
+      assert.equal(replaceBtn.textContent, 'Replace key')
+      replaceBtn.click()
+      await flush(2)
+      const busyReplaceBtn = dlg.querySelector('[data-focus-id="dialog-auth-fix"]')!
+      assert.equal(busyReplaceBtn.textContent, 'Replacing key…')
+      assert.equal(busyReplaceBtn.textContent.includes('Signing in'), false)
+      assert.equal(busyReplaceBtn.disabled, true)
+      resolveFix!()
+      await flush()
+
+      // Trigger restart-listener in health row -> busy label must be "Restarting listener…", never "Signing in…".
+      const restartBtn = dlg.querySelector('[data-focus-id="dialog-fix-loop"]')!
+      assert.equal(restartBtn.textContent, 'Restart listener')
+      restartBtn.click()
+      await flush(2)
+      const busyRestartBtn = dlg.querySelector('[data-focus-id="dialog-fix-loop"]')!
+      assert.equal(busyRestartBtn.textContent, 'Restarting listener…')
+      assert.equal(busyRestartBtn.textContent.includes('Signing in'), false)
+      assert.equal(busyRestartBtn.disabled, true)
+      resolveFix!()
+      await flush()
+    } finally {
+      handle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-18: consolePending keeps Console checklist visible in workspace & dialog, verifies setup, and locks Live switch', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    const base = getScenarioSnapshot('connected-paused')
+    const pendingSnap: ConnectorUiSnapshot = {
+      ...base,
+      connection: {
+        ...base.connection!,
+        consolePending: true,
+        consoleUrl: 'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat',
+        consoleItems: [
+          { label: 'App name', value: '@Orca Helper' },
+          { label: 'Pub/Sub topic', value: 'projects/example-gchat-project/topics/orca-gchat-spike' }
+        ]
+      }
+    }
+    const apiWrap = makeMockFrameApi(pendingSnap, {
+      'ui.verifyConsoleSetup': () => ({
+        ...pendingSnap,
+        connection: { ...pendingSnap.connection!, consolePending: false }
+      })
+    })
+    const handle = mountPanel(doc.body as unknown as HTMLElement, apiWrap.api)
+    try {
+      await flush()
+      // Live switch is disabled with inline explanation.
+      const sw = doc.querySelector('[data-focus-id="top-listener-switch"]')!
+      assert.equal(sw.disabled, true)
+      assert.ok(doc.querySelector('[data-console-lock-note]')!.textContent.includes('Console setup is verified'))
+
+      // Workspace shows checklist, Open Console, and Verify setup.
+      const card = doc.querySelector('[data-console-pending]')!
+      assert.ok(card.textContent.includes('projects/example-gchat-project/topics/orca-gchat-spike'))
+      doc.querySelector('[data-focus-id="workspace-open-console"]')!.click()
+      await flush()
+      assert.equal(
+        apiWrap.openedUrls[0],
+        'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat'
+      )
+
+      // Connection dialog also shows Console handoff checklist.
+      doc.querySelector('[data-gear-trigger]')!.click()
+      assert.ok(doc.querySelector('dialog [data-console-pending]'))
+      doc.querySelector('[data-focus-id="dialog-verify-console"]')!.click()
+      await flush()
+      assert.ok(apiWrap.calls.some((c) => c.name === 'ui.verifyConsoleSetup'))
+      assert.equal(doc.querySelector('[data-console-pending]'), null)
+      assert.equal(doc.querySelector('[data-focus-id="top-listener-switch"]')!.disabled, false)
+    } finally {
+      handle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-13: credentialMissing renders create-key, key-file, and keyless recovery paths and pairing.error is always visible', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    const base = getScenarioSnapshot('connected-paused')
+    const missingCredSnap: ConnectorUiSnapshot = {
+      ...base,
+      connection: { ...base.connection!, credentialMissing: true }
+    }
+    const apiWrap = makeMockFrameApi(missingCredSnap)
+    const handle = mountPanel(doc.body as unknown as HTMLElement, apiWrap.api)
+    try {
+      await flush()
+      assert.ok(doc.querySelector('[data-credential-recovery]'))
+
+      // 1. Create key
+      doc.querySelector('[data-focus-id="workspace-cred-create-key"]')!.click()
+      await flush()
+      assert.deepEqual(
+        apiWrap.calls.find((c) => c.name === 'ui.supplyCredential')?.input,
+        { mode: 'create-key' }
+      )
+
+      // 2. Use keyless
+      doc.querySelector('[data-focus-id="workspace-cred-keyless"]')!.click()
+      await flush()
+      assert.deepEqual(
+        apiWrap.calls.filter((c) => c.name === 'ui.supplyCredential')[1]?.input,
+        { mode: 'keyless' }
+      )
+
+      // 3. Choose key file (disabled until path entered)
+      const submitBtn = doc.querySelector('[data-focus-id="workspace-cred-keyfile-submit"]')!
+      assert.equal(submitBtn.disabled, true)
+      const inp = doc.querySelector('[data-focus-id="workspace-cred-keyfile-input"]')!
+      inp.value = '/tmp/example-sa-key.json'
+      inp.dispatchEvent(new FakeEvent('input'))
+      assert.equal(submitBtn.disabled, false)
+      submitBtn.click()
+      await flush()
+      assert.deepEqual(
+        apiWrap.calls.filter((c) => c.name === 'ui.supplyCredential')[2]?.input,
+        { mode: 'key-file', keyFilePath: '/tmp/example-sa-key.json' }
+      )
+
+      // Also present inside Connection dialog.
+      doc.querySelector('[data-gear-trigger]')!.click()
+      assert.ok(doc.querySelector('dialog [data-credential-recovery]'))
+    } finally {
+      handle.dispose()
+    }
+
+    // pairing.error visible both when status === 'listening' and when status === 'failed'.
+    const pairListenErr = getScenarioSnapshot('setup-pairing')
+    pairListenErr.pairing = {
+      ...pairListenErr.pairing!,
+      status: 'listening',
+      error: 'Listener failed to start: missing service account key'
+    }
+    const p1Api = makeMockFrameApi(pairListenErr)
+    const p1Handle = mountPanel(doc.body as unknown as HTMLElement, p1Api.api)
+    try {
+      await flush()
+      assert.ok(
+        doc.querySelector('[data-pairing-error]')!.textContent.includes('Listener failed to start: missing service account key')
+      )
+    } finally {
+      p1Handle.dispose()
+    }
+
+    const pairFail = getScenarioSnapshot('setup-pairing')
+    pairFail.pairing = { ...pairFail.pairing!, status: 'failed', error: 'DM check failed with HTTP 401' }
+    const p2Api = makeMockFrameApi(pairFail)
+    const p2Handle = mountPanel(doc.body as unknown as HTMLElement, p2Api.api)
+    try {
+      await flush()
+      assert.ok(doc.querySelector('[data-pairing-error]')!.textContent.includes('DM check failed with HTTP 401'))
+    } finally {
+      p2Handle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-06, GCP-30, GCP-31, GCP-42, GCP-46: multi-account chooser, projectsTruncated, projectsError, Check again, Workspace note, permissions wording', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    const snap: ConnectorUiSnapshot = {
+      ...getScenarioSnapshot('setup-step1'),
+      gcloudAccounts: ['alex@example.com', 'ops@example.com'],
+      projectsTruncated: true,
+      projectsError: 'Partial project list: resource manager returned 503',
+      preflight: {
+        state: 'missing-iam',
+        projectId: 'example-gchat-project',
+        authMode: 'sa-key',
+        missingPermissions: ['pubsub.topics.setIamPolicy', 'serviceusage.services.use'],
+        workspaceNote: 'Google Chat apps require a Google Workspace Business or Enterprise account.',
+        summary: 'Missing 2 required permission(s)'
+      }
+    }
+    const apiWrap = makeMockFrameApi(snap)
+    const handle = mountPanel(doc.body as unknown as HTMLElement, apiWrap.api)
+    try {
+      await flush()
+      // Truncation hint, projectsError, Workspace note, and "permissions" (not "roles").
+      assert.ok(doc.querySelector('[data-projects-truncated]')!.textContent.includes('first 200 projects'))
+      assert.ok(doc.querySelector('[data-projects-error]')!.textContent.includes('503'))
+      assert.ok(doc.querySelector('[data-workspace-note]')!.textContent.includes('Google Workspace Business or Enterprise'))
+      assert.ok(doc.body.textContent.includes('grant these permissions'))
+      assert.equal(doc.body.textContent.includes('grant these roles'), false)
+
+      // Check again button on missing-iam invokes ui.selectProject with 60_000 timeout.
+      doc.querySelector('[data-focus-id="setup-preflight-recheck"]')!.click()
+      await flush()
+      const checkCall = apiWrap.calls.find((c) => c.name === 'ui.selectProject')
+      assert.deepEqual(checkCall?.input, { projectId: 'example-gchat-project' })
+      assert.equal(checkCall?.options?.timeoutMs, 60_000)
+
+      // Also verify Check again appears on preflight state === 'error'.
+      apiWrap.emitPlugin('ui.updated', {
+        ...snap,
+        preflight: {
+          state: 'error',
+          projectId: 'example-gchat-project',
+          authMode: 'sa-key',
+          summary: 'Could not check existing Chat app',
+          detail: 'HTTP 503 Service Unavailable'
+        }
+      })
+      assert.ok(doc.querySelector('[data-focus-id="setup-preflight-recheck"]'))
+
+      // Multi-account Switch opens chooser -> select existing account or new account.
+      doc.querySelector('[data-focus-id="setup-switch-account"]')!.click()
+      assert.ok(doc.querySelector('[data-account-chooser]'))
+      doc.querySelector('[data-account-option="ops@example.com"]')!.click()
+      await flush()
+      const pickAcctCall = apiWrap.calls.find((c) => c.name === 'ui.gcloudSignIn')
+      assert.deepEqual(pickAcctCall?.input, { account: 'ops@example.com' })
+      assert.equal(pickAcctCall?.options?.timeoutMs, 310_000)
+
+      // Reopen chooser and pick Sign in with new account -> calls ui.gcloudSignIn with undefined input.
+      doc.querySelector('[data-focus-id="setup-switch-account"]')!.click()
+      doc.querySelector('[data-focus-id="setup-signin-new-account"]')!.click()
+      await flush()
+      const newAcctCall = apiWrap.calls.filter((c) => c.name === 'ui.gcloudSignIn')[1]
+      assert.equal(newAcctCall?.input, undefined)
+      assert.equal(newAcctCall?.options?.timeoutMs, 310_000)
+    } finally {
+      handle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-16, GCP-36, GCP-40: Export one-listener warning and Disconnect keyId, revokeKey checkbox, and GCP resource note', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    const base = getScenarioSnapshot('connected')
+    const snap: ConnectorUiSnapshot = {
+      ...base,
+      connection: {
+        ...base.connection!,
+        keyId: '1234567890abcdef1234567890abcdef12345678',
+        keyOwnedByPlugin: true
+      }
+    }
+    const apiWrap = makeMockFrameApi(snap)
+    const handle = mountPanel(doc.body as unknown as HTMLElement, apiWrap.api, { initialOpenDialog: true })
+    try {
+      await flush()
+      const dlg = doc.querySelector('dialog')!
+
+      // GCP-36: one-listener-only warning next to Export profile.
+      assert.ok(dlg.querySelector('[data-export-warning]')!.textContent.includes('Only one host can pull'))
+
+      // GCP-16 & GCP-40: Disconnect shows keyId, revokeKey checkbox, and remaining GCP resources note.
+      dlg.querySelector('[data-disconnect-trigger]')!.click()
+      assert.equal(
+        dlg.querySelector('[data-disconnect-key-id]')?.textContent,
+        '1234567890abcdef1234567890abcdef12345678'
+      )
+      assert.ok(dlg.querySelector('[data-disconnect-gcp-note]')!.textContent.includes('remain until removed in Google Cloud'))
+      const revokeCb = dlg.querySelector('[data-disconnect-revoke-cb]')!
+      assert.equal(revokeCb.checked, false)
+      revokeCb.checked = true
+      revokeCb.dispatchEvent(new FakeEvent('change'))
+
+      dlg.querySelector('[data-focus-id="dialog-disconnect-confirm"]')!.click()
+      await flush()
+      const discCall = apiWrap.calls.find((c) => c.name === 'ui.disconnect')
+      assert.deepEqual(discCall?.input, { revokeKey: true })
+    } finally {
+      handle.dispose()
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('GCP-03, GCP-12: failed Step 2 provisioning job and himmes coexist show Sign in again when signed-out or expired', async () => {
+  const { doc, restore } = setupFakeDom()
+  try {
+    // 1. Step 2 failed provisioning with signed-out preflight -> primary Sign in again calling ui.gcloudSignIn (310_000).
+    const provSnap = getScenarioSnapshot('setup-provisioning')
+    const failedExpiredSnap: ConnectorUiSnapshot = {
+      ...provSnap,
+      preflight: { ...provSnap.preflight, state: 'signed-out' },
+      provisionJob: {
+        ...provSnap.provisionJob!,
+        status: 'failed',
+        error: 'Google Cloud session expired. Sign in again to continue.'
+      }
+    }
+    const pApi = makeMockFrameApi(failedExpiredSnap)
+    const pHandle = mountPanel(doc.body as unknown as HTMLElement, pApi.api)
+    try {
+      await flush()
+      const signInBtn = doc.querySelector('[data-focus-id="prov-signin-btn"]')!
+      assert.ok(signInBtn.classList.contains('og-btn-primary'))
+      assert.ok(signInBtn.textContent.includes('Sign in again'))
+      signInBtn.click()
+      await flush()
+      const call = pApi.calls.find((c) => c.name === 'ui.gcloudSignIn')
+      assert.equal(call?.options?.timeoutMs, 310_000)
+    } finally {
+      pHandle.dispose()
+    }
+
+    // 2. himmes coexist with existing account but preflight.state === 'signed-out' -> shows Sign in again & disables Create & resume.
+    const hmExpiredSnap: ConnectorUiSnapshot = {
+      ...getScenarioSnapshot('import-himmes-paused'),
+      gcloudSignedInAccount: 'alex@example.com',
+      preflight: {
+        state: 'signed-out',
+        authMode: 'sa-key',
+        summary: 'Google Cloud session expired.'
+      }
+    }
+    const hApi = makeMockFrameApi(hmExpiredSnap)
+    const hHandle = mountPanel(doc.body as unknown as HTMLElement, hApi.api, { initialOpenDialog: true })
+    try {
+      await flush()
+      const dlg = doc.querySelector('dialog')!
+      const signInBtn = dlg.querySelector('[data-focus-id="himmes-signin-btn"]')!
+      assert.ok(signInBtn.textContent.includes('Sign in again'))
+      const resumeBtn = dlg.querySelector('[data-focus-id="himmes-resume"]')!
+      assert.equal(resumeBtn.disabled, true)
+      signInBtn.click()
+      await flush()
+      const call = hApi.calls.find((c) => c.name === 'ui.gcloudSignIn')
+      assert.equal(call?.options?.timeoutMs, 310_000)
+    } finally {
+      hHandle.dispose()
     }
   } finally {
     restore()
